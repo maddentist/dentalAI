@@ -170,18 +170,29 @@ class DentalMasterTrainer:
                 continue
 
             _, _, bw, bh = resolved_imgs[img_id]
-            x, y, w, h = ann['bbox']
-            if bw <= 0 or bh <= 0 or w <= 0 or h <= 0:
-                skip_reasons["non_positive_bbox_or_dim"] += 1
+            if bw <= 0 or bh <= 0:
+                skip_reasons["non_positive_img_dim"] += 1
                 continue
 
-            cx = max(0.001, min(0.999, (x + w / 2.0) / bw))
-            cy = max(0.001, min(0.999, (y + h / 2.0) / bh))
-            nw = max(0.001, min(0.999, w / bw))
-            nh = max(0.001, min(0.999, h / bh))
+            segs = ann.get("segmentation")
+            if not segs or not isinstance(segs, list) or len(segs[0]) < 6:
+                skip_reasons["missing_or_invalid_segmentation"] += 1
+                continue
+
+            # Take the largest polygon if multiple are present
+            poly = max(segs, key=len)
+            if len(poly) < 6 or len(poly) % 2 != 0:
+                skip_reasons["invalid_polygon_coords"] += 1
+                continue
+
+            coords = []
+            for i in range(0, len(poly), 2):
+                px = max(0.0, min(1.0, poly[i] / bw))
+                py = max(0.0, min(1.0, poly[i + 1] / bh))
+                coords.append(f"{px:.6f} {py:.6f}")
 
             valid_labels.setdefault(img_id, []).append(
-                f"{disease_id} {cx:.6f} {cy:.6f} {nw:.6f} {nh:.6f}"
+                f"{disease_id} " + " ".join(coords)
             )
             class_counts[disease_id] += 1
 
@@ -259,21 +270,21 @@ class DentalMasterTrainer:
 
     def prompt_training_config(self):
         print("\n=== Training Speed / Accuracy Profile ===")
-        print("1. Fast     (yolo11n.pt | imgsz=416 | batch=4 | epochs=10)  ~3-5x faster on CPU")
-        print("2. Balanced (yolo11n.pt | imgsz=640 | batch=2 | epochs=15)  good for small lesions")
-        print("3. Accurate (yolo11s.pt | imgsz=640 | batch=2 | epochs=30)  slowest on CPU")
+        print("1. Fast     (yolo11n-seg.pt | imgsz=416 | batch=4 | epochs=10)  ~3-5x faster on CPU")
+        print("2. Balanced (yolo11n-seg.pt | imgsz=640 | batch=2 | epochs=15)  good for small lesions")
+        print("3. Accurate (yolo11s-seg.pt | imgsz=640 | batch=2 | epochs=30)  slowest on CPU")
         print("4. Custom   (pick each option manually)")
         choice = input("Select profile [1-4, default=1]: ").strip() or "1"
 
         if choice == "1":
-            return {"model": "yolo11n.pt", "imgsz": 416, "batch": 4, "epochs": 10}
+            return {"model": "yolo11n-seg.pt", "imgsz": 416, "batch": 4, "epochs": 10}
         elif choice == "2":
-            return {"model": "yolo11n.pt", "imgsz": 640, "batch": 2, "epochs": 15}
+            return {"model": "yolo11n-seg.pt", "imgsz": 640, "batch": 2, "epochs": 15}
         elif choice == "3":
-            return {"model": "yolo11s.pt", "imgsz": 640, "batch": 2, "epochs": 30}
+            return {"model": "yolo11s-seg.pt", "imgsz": 640, "batch": 2, "epochs": 30}
 
         # Custom manual selection
-        model = input(f"Model (yolo11n.pt / yolo11s.pt) [default={self.yolo_model}]: ").strip() or self.yolo_model
+        model = input(f"Model (yolo11n-seg.pt / yolo11s-seg.pt) [default={self.yolo_model}]: ").strip() or self.yolo_model
         imgsz = int(input("Image size (416 / 512 / 640) [default=640]: ").strip() or 640)
         batch = int(input("Batch size (1 / 2 / 4 / 8) [default=2]: ").strip() or 2)
         epochs = int(input("Epochs [default=10]: ").strip() or 10)
@@ -337,12 +348,12 @@ class DentalMasterTrainer:
 
     def export_onnx(self, weights_path=None, imgsz=416):
         if weights_path is None:
-            # Grab the most recent runs/detect/train*/weights/best.pt
+            # Grab the most recent runs/segment/train*/weights/best.pt
             candidates = sorted(
-                Path("runs/detect").glob("train*/weights/best.pt"),
+                Path("runs/segment").glob("train*/weights/best.pt"),
                 key=lambda p: p.stat().st_mtime,
                 reverse=True,
-            )
+                )
             if not candidates:
                 log.error("No best.pt found under runs/detect/train*/weights/")
                 return None
