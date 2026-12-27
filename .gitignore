@@ -1,0 +1,8 @@
+data_raw/
+datasets/
+venv/
+runs/
+
+*.pt
+HFtoken.txt
+*.log
