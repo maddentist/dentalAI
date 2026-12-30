@@ -151,13 +151,24 @@ class DentalDualTrainer:
     # -----------------------------------------------------------------------
     def detect_device(self):
         if torch.cuda.is_available():
-            gpu_name = torch.cuda.get_device_name(0)
+            gpu_count = torch.cuda.device_count()
+            names = [torch.cuda.get_device_name(i) for i in range(gpu_count)]
             vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-            log.info(f"GPU detected: {gpu_name} ({vram_gb:.1f} GB VRAM) -> device=0")
+
+            if gpu_count > 1:
+                devices = list(range(gpu_count))  # e.g. [0, 1]
+                workers = min(8, 2 * gpu_count)
+                log.info(
+                    f"{gpu_count} GPUs detected ({', '.join(names)}, ~{vram_gb:.1f} GB each) "
+                    f"-> device={devices}, workers={workers}"
+                )
+                return devices, workers
+
+            log.info(f"1 GPU detected: {names[0]} (~{vram_gb:.1f} GB VRAM) -> device=0, workers=4")
             return 0, 4
 
         if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-            log.info("Apple Silicon GPU (MPS) detected -> device='mps'")
+            log.info("Apple Silicon GPU (MPS) detected -> device='mps', workers=2")
             return "mps", 2
 
         log.info("No CUDA/MPS GPU detected -> falling back to CPU (workers=0)")
@@ -354,11 +365,15 @@ class DentalDualTrainer:
     # -----------------------------------------------------------------------
     # 3. Training & ONNX Export
     # -----------------------------------------------------------------------
-    def export_onnx(self, key: str, weights_path: Path | None = None, imgsz: int = 416):
+    def export_onnx(self, key: str, weights_path: Path | str | None = None, imgsz: int = 640):
         pipe = self.pipelines[key]
+        exports_dir = Path(self.exports_dir)
+        exports_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Locate best.pt automatically if not explicitly provided
         if weights_path is None:
             candidates = sorted(
-                Path("runs/segment").glob(f"{pipe['run_name']}*/weights/best.pt"),
+                Path(".").rglob(f"{pipe['run_name']}*/weights/best.pt"),
                 key=lambda p: p.stat().st_mtime,
                 reverse=True,
             )
@@ -366,23 +381,34 @@ class DentalDualTrainer:
                 log.error(f"No best.pt found for pipeline '{key}'.")
                 return None
             weights_path = candidates[0]
+        else:
+            weights_path = Path(weights_path)
+            if not weights_path.exists():
+                log.error(f"Specified weights not found: {weights_path}")
+                return None
 
-        log.info(f"[{key}] Exporting {weights_path} -> ONNX (imgsz={imgsz})...")
+        log.info(f"Exporting '{key}' from {weights_path} at imgsz={imgsz}...")
+
+        # 2. Export to ONNX (fixed input shape matching Blazor/ONNX Runtime Web)
         model = YOLO(str(weights_path))
         exported_path = Path(
             model.export(
                 format="onnx",
                 imgsz=imgsz,
-                opset=17,
+                opset=12,
                 simplify=True,
                 dynamic=False,
             )
         )
 
-        final_path = self.exports_dir / pipe["export_name"]
-        shutil.copy2(exported_path, final_path)
-        log.info(f"[{key}] Saved Blazor-ready ONNX model to: {final_path}")
-        return final_path
+        # 3. Move/copy to exports_dir with the expected filename
+        dest_name = pipe.get("onnx_name", f"{key}_seg.onnx")
+        dest_path = exports_dir / dest_name
+        shutil.copy2(exported_path, dest_path)
+
+        size_mb = dest_path.stat().st_size / (1024 ** 2)
+        log.info(f"Saved ONNX export for '{key}' -> {dest_path} ({size_mb:.1f} MB)")
+        return dest_path
 
     def train_pipeline(self, key: str, cfg: dict, device, workers: int, do_export: bool = True):
         pipe = self.pipelines[key]
@@ -401,28 +427,42 @@ class DentalDualTrainer:
             f"epochs={cfg['epochs']} | device={device} | workers={workers}"
         )
 
+        batch = cfg["batch"]
+        if isinstance(device, list) and len(device) > 1:
+            n_gpus = len(device)
+            if batch < n_gpus or batch % n_gpus != 0:
+                adjusted = max(n_gpus, ((batch + n_gpus - 1) // n_gpus) * n_gpus)
+                log.warning(
+                    f"Batch size {batch} is not divisible by {n_gpus} GPUs. "
+                    f"Auto-adjusting batch -> {adjusted} ({adjusted // n_gpus} per GPU)."
+                )
+                batch = adjusted
+
+        project_dir = str(Path("runs/segment").resolve())
+
         try:
             model = YOLO(cfg["model"])
             results = model.train(
                 data=str(yaml_path),
                 epochs=cfg["epochs"],
                 imgsz=cfg["imgsz"],
-                batch=cfg["batch"],
+                batch=batch,
                 workers=workers,
                 device=device,
-                project="runs/segment",
+                patience=cfg.get("patience", 20),
+                fliplr=cfg.get("fliplr", 0.0),
+                flipud=cfg.get("flipud", 0.0),
+                degrees=cfg.get("degrees", 5.0),
+                scale=cfg.get("scale", 0.3),
+                mosaic=cfg.get("mosaic", 0.0),
+                project=str(Path("runs/segment").resolve()),
                 name=pipe["run_name"],
                 exist_ok=True,
                 verbose=True,
             )
 
             if do_export:
-                save_dir = getattr(results, "save_dir", None)
-                best_pt = Path(save_dir) / "weights" / "best.pt" if save_dir else None
-                if best_pt and best_pt.exists():
-                    self.export_onnx(key, weights_path=best_pt, imgsz=cfg["imgsz"])
-                else:
-                    self.export_onnx(key, imgsz=cfg["imgsz"])
+                self.export_onnx(key, imgsz=cfg["imgsz"])
         except Exception:
             log.error(f"Pipeline '{key}' crashed:")
             log.error(traceback.format_exc())

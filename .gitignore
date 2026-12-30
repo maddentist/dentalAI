@@ -2,6 +2,7 @@ data_raw/
 datasets/
 venv/
 runs/
+exports/
 
 *.pt
 HFtoken.txt
