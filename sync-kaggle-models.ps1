@@ -1,12 +1,45 @@
-<#
+﻿<#
 .SYNOPSIS
     Syncs the latest trained ONNX models from a Kaggle notebook's outputs into
-    DentalAI.train/exports/ and dentalAI.UI/.../wwwroot/models/.
+    DentalAI.train/exports/ and dentalAI.UI/com.maddentist.dentalAI.WebUI/wwwroot/models/.
 
 .DESCRIPTION
-    Calls the Kaggle REST API directly (no Python or Kaggle CLI required).
-    Checks a local version/timestamp stamp so builds with up-to-date models
-    complete in milliseconds and offline builds never fail when local models exist.
+    Invoked automatically BeforeBuild by dentalAI.UI/Directory.Build.targets (and runnable
+    manually from PowerShell). Communicates directly with the Kaggle REST API without requiring
+    Python or the Kaggle CLI.
+
+    Performance & offline guarantees:
+      - Maintains a local stamp file (exports/.kaggle-models-sync.json) tracking last check time,
+        kernel version, and per-file size/URL fingerprints.
+      - Skips network calls during the cooldown window (default 5 minutes) when both local models
+        already exist, keeping rapid Visual Studio F5 rebuilds near-instant.
+      - Degrades gracefully to warnings (exit 0) when offline or missing credentials if local
+        models are already present, unless -Strict is passed.
+
+.PARAMETER UserName
+    Kaggle account username owning the training notebook (default: "mathieuderbanne").
+
+.PARAMETER KernelSlug
+    Kaggle kernel/notebook slug whose output artifacts contain the exported .onnx files
+    (default: "dentalai").
+
+.PARAMETER CooldownMinutes
+    Minimum minutes between remote Kaggle API checks when local models are already present
+    (default: 5). Ignored when -Force or -CheckOnly is specified.
+
+.PARAMETER Force
+    Bypasses both the cooldown timer and cached file fingerprints to re-download all models.
+
+.PARAMETER CheckOnly
+    Queries Kaggle and prints the remote kernel version and discovered .onnx files without
+    downloading anything or modifying local files.
+
+.PARAMETER Strict
+    Fails the script (exit 1) if credentials are missing, Kaggle is unreachable, or no .onnx
+    files exist — even when local fallback models are present.
+
+.PARAMETER Quiet
+    Suppresses informational [KaggleSync] log lines (warnings and errors are still emitted).
 #>
 [CmdletBinding()]
 param(
@@ -22,27 +55,42 @@ param(
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
-# Ensure TLS 1.2+ on Windows PowerShell 5.1
+# Ensure TLS 1.2+ is enabled on Windows PowerShell 5.1 (older defaults fail against Kaggle HTTPS).
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
+# Resolve solution-relative directories so the script works regardless of the caller's working directory.
 $scriptDir    = Split-Path -Parent $MyInvocation.MyCommand.Path
 $solutionRoot = Split-Path -Parent $scriptDir
 $exportsDir   = Join-Path $scriptDir "exports"
+# Both WebUI and WinUI consume models from WebUI/wwwroot/models/ (WinUI links them as MauiAsset).
 $uiModelsDir  = Join-Path $solutionRoot "dentalAI.UI\com.maddentist.dentalAI.WebUI\wwwroot\models"
 $stampPath    = Join-Path $exportsDir ".kaggle-models-sync.json"
 
+# Canonical ONNX filenames expected by DentalInferenceService.cs.
 $expectedModels = @("teeth_fdi_seg.onnx", "disease_seg.onnx")
 
+<#
+.SYNOPSIS
+    Writes a tagged informational message to stdout unless -Quiet is active.
+#>
 function Write-Info([string]$Message) {
     if (-not $Quiet) {
         Write-Host "[KaggleSync] $Message"
     }
 }
 
+<#
+.SYNOPSIS
+    Writes a tagged non-fatal warning message (visible in MSBuild/Visual Studio Output).
+#>
 function Write-Warn([string]$Message) {
     Write-Warning "[KaggleSync] $Message"
 }
 
+<#
+.SYNOPSIS
+    Returns $true only if every expected ONNX model file already exists in wwwroot/models/.
+#>
 function Test-LocalModelsPresent {
     foreach ($name in $expectedModels) {
         if (-not (Test-Path (Join-Path $uiModelsDir $name))) {
@@ -52,6 +100,10 @@ function Test-LocalModelsPresent {
     return $true
 }
 
+<#
+.SYNOPSIS
+    Reads and parses the local sync stamp JSON file, returning $null if absent or corrupted.
+#>
 function Load-Stamp {
     if (-not (Test-Path $stampPath)) { return $null }
     try {
@@ -61,11 +113,27 @@ function Load-Stamp {
     }
 }
 
+<#
+.SYNOPSIS
+    Persists updated sync metadata (kernel version, timestamp, per-model fingerprints) to disk.
+#>
 function Save-Stamp($StampObj) {
     New-Item -ItemType Directory -Force -Path $exportsDir | Out-Null
     $StampObj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $stampPath -Encoding UTF8
 }
 
+<#
+.SYNOPSIS
+    Discovers Kaggle API credentials and builds HTTP Authorization headers.
+.DESCRIPTION
+    Checks credential sources in priority order:
+      1. Solution-root `kaggle.json` (d:\source\dentalAI\kaggle.json)
+      2. User-profile `~/.kaggle/kaggle.json`
+      3. `KAGGLE_API_TOKEN` environment variable (Bearer token)
+      4. `~/.kaggle/access_token` file (Bearer token)
+      5. `KAGGLE_USERNAME` + `KAGGLE_KEY` environment variables (HTTP Basic auth)
+    Supports both modern Kaggle API tokens (`KGAT_*` -> Bearer) and legacy username/key pairs (Basic).
+#>
 function Get-KaggleAuthHeaders {
     $candidates = @(
         (Join-Path $solutionRoot "kaggle.json"),
@@ -122,6 +190,11 @@ function Get-KaggleAuthHeaders {
     return $null
 }
 
+<#
+.SYNOPSIS
+    Pages through Kaggle's `/api/v1/kernels/output` endpoint to retrieve every output file
+    produced by the notebook's latest run.
+#>
 function Get-AllKernelOutputFiles([hashtable]$Headers) {
     $allFiles = New-Object System.Collections.Generic.List[object]
     $pageToken = $null
@@ -151,6 +224,11 @@ function Get-AllKernelOutputFiles([hashtable]$Headers) {
     }
 }
 
+<#
+.SYNOPSIS
+    Queries Kaggle's `/api/v1/kernels/pull` metadata endpoint to obtain the notebook's current
+    integer version number for reliable change detection. Returns $null if unavailable.
+#>
 function Get-KernelVersion([hashtable]$Headers) {
     try {
         $uri = "https://www.kaggle.com/api/v1/kernels/pull?userName=$([Uri]::EscapeDataString($UserName))&kernelSlug=$([Uri]::EscapeDataString($KernelSlug))"
@@ -162,12 +240,14 @@ function Get-KernelVersion([hashtable]$Headers) {
             return [int]$resp.metadata.versionNumber
         }
     } catch {
-        # Version metadata is optional; fall back to per-file url/size fingerprint
+        # Version metadata is optional; caller falls back to per-file URL + byte-size fingerprints.
     }
     return $null
 }
 
-# 1. Fast cooldown check so rapid F5 rebuilds add ~0 ms latency
+# ===========================================================================
+# Step 1: Cooldown Gate (avoids network round-trips during rapid F5 rebuilds)
+# ===========================================================================
 $stamp = Load-Stamp
 $modelsPresent = Test-LocalModelsPresent
 $kernelId = "$UserName/$KernelSlug"
@@ -181,11 +261,13 @@ if (-not $Force -and -not $CheckOnly -and $modelsPresent -and $stamp -and $stamp
             exit 0
         }
     } catch {
-        # Ignore malformed timestamp and proceed with check
+        # Ignore malformed timestamp and proceed with a fresh remote check.
     }
 }
 
-# 2. Load credentials
+# ===========================================================================
+# Step 2: Load Kaggle API Credentials
+# ===========================================================================
 $headers = Get-KaggleAuthHeaders
 if (-not $headers) {
     $msg = "No Kaggle credentials found (expected $solutionRoot\kaggle.json or ~/.kaggle/kaggle.json)."
@@ -197,7 +279,9 @@ if (-not $headers) {
     exit 1
 }
 
-# 3. Query Kaggle kernel output files + version
+# ===========================================================================
+# Step 3: Query Kaggle Kernel Output Listing & Version Metadata
+# ===========================================================================
 try {
     Write-Info "Checking Kaggle outputs for '$kernelId'..."
     $outputInfo = Get-AllKernelOutputFiles -Headers $headers
@@ -212,8 +296,10 @@ try {
     exit 1
 }
 
+# Filter remote notebook artifacts down to ONNX model files.
 $onnxFiles = @($outputInfo.Files | Where-Object { $_.fileName -and $_.fileName.ToLowerInvariant().EndsWith(".onnx") })
 
+# Dry-run inspection mode (-CheckOnly): display inventory and exit without downloading.
 if ($CheckOnly) {
     Write-Host "Kernel:  $kernelId (version: $(if ($null -ne $remoteVersion) { "v$remoteVersion" } else { 'unknown' }))"
     Write-Host "Total output files: $($outputInfo.Files.Count)"
@@ -235,7 +321,10 @@ if ($onnxFiles.Count -eq 0) {
     exit 1
 }
 
-# Match each expected model (with fallback fdi_seg.onnx -> teeth_fdi_seg.onnx if needed)
+# ===========================================================================
+# Step 4: Match Expected Model Filenames & Download Updated Artifacts
+# ===========================================================================
+# Includes legacy fallback mapping `fdi_seg.onnx` -> `teeth_fdi_seg.onnx` for older notebook versions.
 $resolvedTargets = @{}
 foreach ($expected in $expectedModels) {
     $match = $onnxFiles | Where-Object { [IO.Path]::GetFileName($_.fileName) -ieq $expected } | Select-Object -First 1
@@ -260,6 +349,7 @@ foreach ($targetName in $resolvedTargets.Keys) {
     $exportDest = Join-Path $exportsDir $targetName
     $uiDest     = Join-Path $uiModelsDir $targetName
 
+    # Build a deterministic fingerprint combining kernel version (or URL) + filename + byte size.
     $fingerprint = if ($null -ne $remoteVersion) {
         "v$remoteVersion|$($remote.fileName)|$($remote.totalBytes)"
     } else {
@@ -282,6 +372,7 @@ foreach ($targetName in $resolvedTargets.Keys) {
         $mb = if ($remote.totalBytes) { " ($([Math]::Round($remote.totalBytes / 1MB, 1)) MB)" } else { "" }
         Write-Info "Downloading $($remote.fileName) -> $targetName$mb..."
 
+        # Stream into a temporary file first so interrupted downloads never corrupt existing local models.
         $tmpPath = "$exportDest.download.tmp"
         try {
             $dlUrl = $remote.url
@@ -289,8 +380,9 @@ foreach ($targetName in $resolvedTargets.Keys) {
                 $dlUrl = "https://www.kaggle.com/api/v1/kernels/output/download?userName=$([Uri]::EscapeDataString($UserName))&kernelSlug=$([Uri]::EscapeDataString($KernelSlug))&fileName=$([Uri]::EscapeDataString($remote.fileName))"
             }
 
-            # Pre-signed GCS URLs reject Authorization headers; only send Kaggle auth to kaggle.com.
-            # Use System.Net.WebClient for full wire-speed streaming downloads in PowerShell 5.1.
+            # IMPORTANT: Kaggle often returns pre-signed Google Cloud Storage URLs that reject
+            # Authorization headers (400 Bad Request), so only attach Kaggle auth for *kaggle.com hosts.
+            # System.Net.WebClient streams directly to disk at full wire speed in PowerShell 5.1.
             $dlUriObj = [Uri]$dlUrl
             $wc = New-Object System.Net.WebClient
             try {
@@ -307,6 +399,7 @@ foreach ($targetName in $resolvedTargets.Keys) {
                 throw "Downloaded file '$targetName' is empty."
             }
 
+            # Atomically move into DentalAI.train/exports/ and mirror into WebUI/wwwroot/models/.
             Move-Item -LiteralPath $tmpPath -Destination $exportDest -Force
             Copy-Item -LiteralPath $exportDest -Destination $uiDest -Force
             $downloadedCount++
@@ -326,6 +419,9 @@ foreach ($targetName in $resolvedTargets.Keys) {
     }
 }
 
+# ===========================================================================
+# Step 5: Persist Updated Stamp File
+# ===========================================================================
 Save-Stamp @{
     kernel         = $kernelId
     version        = $remoteVersion
