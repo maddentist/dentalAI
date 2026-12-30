@@ -1,0 +1,400 @@
+"""
+Unit Tests for DentalAI's Tier 1 Training Pipeline (`dental_trainer.py`).
+
+Verifies all pure clinical, geometric, dataset-splitting, pseudo-labeling, weight-transfer,
+and threshold-optimization helpers using Python's built-in `unittest` module (no external
+test runner required).
+
+Run locally:
+    .\\venv\\Scripts\\python.exe -m unittest discover -s tests -v
+"""
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from PIL import Image
+
+# Ensure the parent `DentalAI.train` directory is importable regardless of working directory.
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import dental_trainer as dt  # noqa: E402
+
+
+class TestClassMappersAndFdiMirroring(unittest.TestCase):
+    """Tests DENTEX COCO category mapping and anatomically valid horizontal FDI mirroring."""
+
+    def test_map_fdi_class_valid_and_invalid(self):
+        """Verifies quadrant/enumeration mapping to canonical 32-class FDI indices."""
+        # Quadrant 0 (Q1) + tooth 0 -> FDI "11" (index 0)
+        self.assertEqual(dt.map_fdi_class({"category_id_1": 0, "category_id_2": 0}), 0)
+        # Quadrant 3 (Q4) + tooth 7 -> FDI "48" (index 31)
+        self.assertEqual(dt.map_fdi_class({"category_id_1": 3, "category_id_2": 7}), 31)
+        # Out-of-range or missing fields return None
+        self.assertIsNone(dt.map_fdi_class({"category_id_1": 4, "category_id_2": 0}))
+        self.assertIsNone(dt.map_fdi_class({"category_id_1": 1, "category_id_2": 8}))
+        self.assertIsNone(dt.map_fdi_class({"category_id_1": None, "category_id_2": 2}))
+
+    def test_map_disease_class_valid_and_invalid(self):
+        """Verifies 4-class pathology index validation."""
+        for idx in range(len(dt.DISEASE_CLASSES)):
+            self.assertEqual(dt.map_disease_class({"category_id_3": idx}), idx)
+        self.assertIsNone(dt.map_disease_class({"category_id_3": -1}))
+        self.assertIsNone(dt.map_disease_class({"category_id_3": 4}))
+        self.assertIsNone(dt.map_disease_class({}))
+
+    def test_mirror_fdi_class_idx_swaps_quadrants_and_is_involution(self):
+        """Mirroring swaps Q1<->Q2 and Q3<->Q4 while preserving tooth rank, and double-mirror is identity."""
+        expected_pairs = [
+            ("11", "21"),
+            ("18", "28"),
+            ("31", "41"),
+            ("36", "46"),
+            ("48", "38"),
+        ]
+        for orig_fdi, mirrored_fdi in expected_pairs:
+            orig_idx = dt.FDI_TO_IDX[orig_fdi]
+            expected_idx = dt.FDI_TO_IDX[mirrored_fdi]
+            self.assertEqual(dt.mirror_fdi_class_idx(orig_idx), expected_idx)
+
+        # Every valid FDI index must map back to itself when mirrored twice.
+        for idx in range(len(dt.FDI_CLASSES)):
+            mirrored = dt.mirror_fdi_class_idx(idx)
+            self.assertIsNotNone(mirrored)
+            self.assertNotEqual(mirrored, idx)
+            self.assertEqual(dt.mirror_fdi_class_idx(mirrored), idx)
+
+        self.assertIsNone(dt.mirror_fdi_class_idx(-1))
+        self.assertIsNone(dt.mirror_fdi_class_idx(32))
+
+    def test_mirror_yolo_seg_line_flips_x_and_remaps_fdi(self):
+        """Horizontal line mirroring transforms x -> 1-x, keeps y fixed, and remaps Q1->Q2."""
+        # Tooth 16 (index 5) with triangle polygon
+        line = f"{dt.FDI_TO_IDX['16']} 0.200000 0.300000 0.250000 0.350000 0.220000 0.400000"
+        mirrored = dt.mirror_yolo_seg_line(line, remap_fdi=True)
+        expected = f"{dt.FDI_TO_IDX['26']} 0.800000 0.300000 0.750000 0.350000 0.780000 0.400000"
+        self.assertEqual(mirrored, expected)
+
+        # Without FDI remapping, class index stays unchanged.
+        mirrored_same_cls = dt.mirror_yolo_seg_line(line, remap_fdi=False)
+        self.assertTrue(mirrored_same_cls.startswith(f"{dt.FDI_TO_IDX['16']} 0.800000 0.300000"))
+
+        # Malformed lines (too few tokens or odd coordinate count) return None.
+        self.assertIsNone(dt.mirror_yolo_seg_line("0 0.1 0.2 0.3 0.4"))
+        self.assertIsNone(dt.mirror_yolo_seg_line("0 0.1 0.2 0.3 0.4 0.5"))
+        self.assertIsNone(dt.mirror_yolo_seg_line("99 0.1 0.2 0.3 0.4 0.5 0.6", remap_fdi=True))
+
+    def test_format_yolo_seg_line_clamps_and_validates(self):
+        """Coordinates outside [0, 1] are clamped; non-finite or <3 vertex polygons return None."""
+        formatted = dt.format_yolo_seg_line(2, [(-0.2, 1.5), (0.5, 0.5), (0.8, 0.2)])
+        self.assertEqual(formatted, "2 0.000000 1.000000 0.500000 0.500000 0.800000 0.200000")
+        self.assertIsNone(dt.format_yolo_seg_line(0, [(0.1, 0.2), (0.3, 0.4)]))
+        self.assertIsNone(dt.format_yolo_seg_line(0, [(float("nan"), 0.2), (0.3, 0.4), (0.5, 0.6)]))
+
+
+class TestStratifiedSplit(unittest.TestCase):
+    """Tests iterative multi-label stratification across rare and common classes."""
+
+    def test_stratified_split_preserves_rare_class_balance_and_determinism(self):
+        """Ensures rare pathology classes appear proportionally in both train and val splits."""
+        # Construct 100 multi-label images:
+        #   class 0 (common): 80 images
+        #   class 1 (medium): 40 images
+        #   class 2 (rare, e.g., Periapical Lesion): 15 images
+        #   class 3 (very rare): 10 images
+        image_classes: dict[int, set[int]] = {}
+        for img_id in range(100):
+            cls_set: set[int] = set()
+            if img_id < 80:
+                cls_set.add(0)
+            if img_id % 5 in (0, 1):
+                cls_set.add(1)
+            if img_id < 15:
+                cls_set.add(2)
+            if img_id >= 90:
+                cls_set.add(3)
+            if not cls_set:
+                cls_set.add(0)
+            image_classes[img_id] = cls_set
+
+        train_a, val_a = dt.stratified_train_val_split(image_classes, val_ratio=0.2, seed=42)
+        train_b, val_b = dt.stratified_train_val_split(image_classes, val_ratio=0.2, seed=42)
+
+        # Deterministic & complete disjoint partition
+        self.assertEqual(train_a, train_b)
+        self.assertEqual(val_a, val_b)
+        self.assertEqual(len(val_a), 20)
+        self.assertEqual(len(train_a), 80)
+        self.assertTrue(set(train_a).isdisjoint(val_a))
+        self.assertEqual(set(train_a) | val_a, set(image_classes.keys()))
+
+        # Rare class 2 (15 imgs -> target 3 in val) and class 3 (10 imgs -> target 2 in val)
+        val_c2 = sum(1 for i in val_a if 2 in image_classes[i])
+        val_c3 = sum(1 for i in val_a if 3 in image_classes[i])
+        self.assertGreaterEqual(val_c2, 2)
+        self.assertLessEqual(val_c2, 4)
+        self.assertGreaterEqual(val_c3, 1)
+        self.assertLessEqual(val_c3, 3)
+
+    def test_stratified_split_edge_cases(self):
+        """Empty and single-image inputs do not crash and return valid partitions."""
+        self.assertEqual(dt.stratified_train_val_split({}, val_ratio=0.2), ([], set()))
+        self.assertEqual(dt.stratified_train_val_split({1: {0}}, val_ratio=0.2), ([1], set()))
+
+
+class TestPseudoLabelFilteringAndDiscovery(unittest.TestCase):
+    """Tests teacher pseudo-label anatomical gating and leak-free image discovery."""
+
+    @staticmethod
+    def _build_valid_jaw_detections(conf: float = 0.85) -> list[dict]:
+        """Creates 16 anatomically valid detections (4 teeth per quadrant) on a panoramic canvas."""
+        dets = []
+        # Q1 (upper-right -> viewer left, upper)
+        for rank, cx in zip((1, 2, 3, 4), (0.45, 0.38, 0.31, 0.24)):
+            dets.append({
+                "class_idx": dt.FDI_TO_IDX[f"1{rank}"],
+                "conf": conf,
+                "cx": cx,
+                "cy": 0.35,
+                "polygon": [(cx - 0.02, 0.30), (cx + 0.02, 0.30), (cx, 0.40)],
+            })
+        # Q2 (upper-left -> viewer right, upper)
+        for rank, cx in zip((1, 2, 3, 4), (0.55, 0.62, 0.69, 0.76)):
+            dets.append({
+                "class_idx": dt.FDI_TO_IDX[f"2{rank}"],
+                "conf": conf,
+                "cx": cx,
+                "cy": 0.35,
+                "polygon": [(cx - 0.02, 0.30), (cx + 0.02, 0.30), (cx, 0.40)],
+            })
+        # Q3 (lower-left -> viewer right, lower)
+        for rank, cx in zip((1, 2, 3, 4), (0.55, 0.62, 0.69, 0.76)):
+            dets.append({
+                "class_idx": dt.FDI_TO_IDX[f"3{rank}"],
+                "conf": conf,
+                "cx": cx,
+                "cy": 0.68,
+                "polygon": [(cx - 0.02, 0.63), (cx + 0.02, 0.63), (cx, 0.73)],
+            })
+        # Q4 (lower-right -> viewer left, lower)
+        for rank, cx in zip((1, 2, 3, 4), (0.45, 0.38, 0.31, 0.24)):
+            dets.append({
+                "class_idx": dt.FDI_TO_IDX[f"4{rank}"],
+                "conf": conf,
+                "cx": cx,
+                "cy": 0.68,
+                "polygon": [(cx - 0.02, 0.63), (cx + 0.02, 0.63), (cx, 0.73)],
+            })
+        return dets
+
+    def test_filter_accepts_valid_jaw_and_deduplicates_classes(self):
+        """Accepts a clean panoramic prediction set and keeps only the highest-conf duplicate."""
+        dets = self._build_valid_jaw_detections(conf=0.80)
+        # Inject a lower-confidence duplicate of tooth 11 and a sub-threshold noise box.
+        dets.append({
+            "class_idx": dt.FDI_TO_IDX["11"],
+            "conf": 0.66,
+            "cx": 0.44,
+            "cy": 0.35,
+            "polygon": [(0.42, 0.30), (0.46, 0.30), (0.44, 0.40)],
+        })
+        dets.append({
+            "class_idx": dt.FDI_TO_IDX["18"],
+            "conf": 0.30,  # below min_conf=0.65
+            "cx": 0.15,
+            "cy": 0.35,
+            "polygon": [(0.13, 0.30), (0.17, 0.30), (0.15, 0.40)],
+        })
+
+        kept, reason = dt.filter_fdi_pseudo_detections(dets, min_conf=0.65, min_teeth=12)
+        self.assertEqual(reason, "ok")
+        self.assertEqual(len(kept), 16)
+        tooth_11 = next(d for d in kept if d["class_idx"] == dt.FDI_TO_IDX["11"])
+        self.assertAlmostEqual(tooth_11["conf"], 0.80)
+
+    def test_filter_rejects_inverted_arches_or_swapped_sides(self):
+        """Rejects anatomically impossible vertical or horizontal jaw inversions."""
+        # Flip vertical positions so upper arch sits below lower arch.
+        vert_inverted = self._build_valid_jaw_detections()
+        for d in vert_inverted:
+            d["cy"] = 1.0 - d["cy"]
+        kept, reason = dt.filter_fdi_pseudo_detections(vert_inverted, min_conf=0.65, min_teeth=12)
+        self.assertEqual(kept, [])
+        self.assertEqual(reason, "inverted_vertical_arches")
+
+        # Flip horizontal positions without remapping FDI labels.
+        horiz_inverted = self._build_valid_jaw_detections()
+        for d in horiz_inverted:
+            d["cx"] = 1.0 - d["cx"]
+        kept, reason = dt.filter_fdi_pseudo_detections(horiz_inverted, min_conf=0.65, min_teeth=12)
+        self.assertEqual(kept, [])
+        self.assertEqual(reason, "inverted_horizontal_quadrants")
+
+    def test_discover_extra_fdi_images_excludes_val_test_gt_and_checkpoints(self):
+        """Only scans extra DENTEX training_data subsets and never leaks val/test/GT images."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "DENTEX"
+            files_to_create = [
+                # Should be INCLUDED:
+                root / "training_data/training_data/unlabelled/xrays/train_0.png",
+                root / "training_data/training_data/quadrant/xrays/train_0.png",
+                root / "training_data/training_data/quadrant-enumeration-disease/xrays/train_0.png",
+                # Should be EXCLUDED:
+                root / "training_data/training_data/quadrant_enumeration/xrays/train_0.png",
+                root / "training_data/training_data/unlabelled/xrays/.ipynb_checkpoints/train_0.png",
+                root / "validation_data/validation_data/quadrant_enumeration_disease/xrays/val_0.png",
+                root / "test_data/disease/input/test_0.png",
+            ]
+            for fpath in files_to_create:
+                fpath.parent.mkdir(parents=True, exist_ok=True)
+                fpath.write_bytes(b"fake")
+
+            found = dt.discover_extra_fdi_images(root)
+            tags = sorted(tag for tag, _ in found)
+            self.assertEqual(tags, ["dis", "quad", "unlbl"])
+            for _, p in found:
+                self.assertNotIn("validation_data", p.parts)
+                self.assertNotIn("test_data", p.parts)
+                self.assertNotIn("quadrant_enumeration", p.parts)
+                self.assertNotIn(".ipynb_checkpoints", p.parts)
+
+
+class TestThresholdsConfigAndDatasetPipeline(unittest.TestCase):
+    """Tests optimal F1 threshold extraction, Tier 1 presets, dataset mirroring, and weight transfer."""
+
+    def test_compute_optimal_conf_thresholds(self):
+        """Locates exact confidence bin maximizing F1 per class and computes macro average."""
+        conf_grid = [0.1, 0.25, 0.4, 0.6]
+        f1_curve = [
+            [0.40, 0.55, 0.82, 0.70],  # Impacted -> peaks at 0.4
+            [0.50, 0.64, 0.60, 0.30],  # Caries   -> peaks at 0.25
+        ]
+        result = dt.compute_optimal_conf_thresholds(
+            f1_curve=f1_curve,
+            conf_grid=conf_grid,
+            class_names=dt.DISEASE_CLASSES,
+            class_indices=[0, 1],
+        )
+        self.assertAlmostEqual(result["Impacted"]["best_conf"], 0.4)
+        self.assertAlmostEqual(result["Impacted"]["best_f1"], 0.82)
+        self.assertAlmostEqual(result["Caries"]["best_conf"], 0.25)
+        self.assertAlmostEqual(result["_macro"]["mean_best_conf"], 0.325)
+
+    def test_get_tier1_config_defaults_and_safety(self):
+        """Verifies safe dental hyperparameters for FDI and Disease Tier 1 presets."""
+        fdi_cfg = dt.get_tier1_config("fdi")
+        dis_cfg = dt.get_tier1_config("disease")
+
+        self.assertEqual(fdi_cfg["fliplr"], 0.0)
+        self.assertEqual(fdi_cfg["imgsz"], 640)
+        self.assertEqual(fdi_cfg["hsv_h"], 0.0)
+        self.assertEqual(fdi_cfg["hsv_s"], 0.0)
+        self.assertTrue(fdi_cfg["cos_lr"])
+        self.assertFalse(fdi_cfg["init_from_fdi"])
+
+        self.assertEqual(dis_cfg["fliplr"], 0.5)
+        self.assertEqual(dis_cfg["imgsz"], 1024)
+        self.assertTrue(dis_cfg["init_from_fdi"])
+
+        with self.assertRaises(ValueError):
+            dt.get_tier1_config("unknown")
+
+    def test_prepare_dataset_mirrors_only_fdi_train_never_val(self):
+        """End-to-end check that FDI prepare_dataset mirrors ONLY train images with remapped labels."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            enum_dir = tmp_path / "raw/training_data/training_data/quadrant_enumeration"
+            xrays_dir = enum_dir / "xrays"
+            xrays_dir.mkdir(parents=True, exist_ok=True)
+
+            # Create 5 synthetic asymmetric panoramic PNGs (left pixel white, right pixel black)
+            # so we can verify actual image pixel mirroring too!
+            coco_images = []
+            coco_anns = []
+            for idx in range(5):
+                fname = f"train_{idx}.png"
+                im = Image.new("RGB", (100, 50), color=(0, 0, 0))
+                im.putpixel((10, 25), (255, 255, 255))
+                im.save(xrays_dir / fname)
+
+                coco_images.append({"id": idx, "file_name": fname, "width": 100, "height": 50})
+                # Tooth 16 (q=0, e=5) on viewer's left side (x in 10..30)
+                coco_anns.append({
+                    "id": idx,
+                    "image_id": idx,
+                    "category_id_1": 0,
+                    "category_id_2": 5,
+                    "segmentation": [[10, 10, 30, 10, 20, 40]],
+                })
+
+            json_path = enum_dir / "train_quadrant_enumeration.json"
+            json_path.write_text(
+                json.dumps({"images": coco_images, "annotations": coco_anns}),
+                encoding="utf-8",
+            )
+
+            trainer = dt.DentalDualTrainer(
+                raw_dir=tmp_path / "raw",
+                datasets_root=tmp_path / "datasets",
+                exports_dir=tmp_path / "exports",
+                runs_dir=tmp_path / "runs",
+            )
+            yaml_path = trainer.prepare_dataset("fdi", val_ratio=0.2, seed=42, mirror_fdi_train=True)
+            self.assertIsNotNone(yaml_path)
+            self.assertTrue(yaml_path.exists())
+
+            train_imgs = sorted((tmp_path / "datasets/dentex_fdi_seg/images/train").glob("*.png"))
+            val_imgs = sorted((tmp_path / "datasets/dentex_fdi_seg/images/val").glob("*.png"))
+
+            # 5 images with val_ratio=0.2 -> 1 val (unmirrored) + 4 train * 2 = 8 train images
+            self.assertEqual(len(val_imgs), 1)
+            self.assertEqual(len(train_imgs), 8)
+            self.assertFalse(any("_mirror" in p.stem for p in val_imgs))
+
+            # Verify one mirrored pair has flipped pixel AND remapped FDI class (16 -> 26).
+            mirror_img_path = next(p for p in train_imgs if p.stem.endswith("_mirror"))
+            with Image.open(mirror_img_path) as mim:
+                # Original white pixel at x=10 in width=100 maps to x=89 after ImageOps.mirror.
+                self.assertEqual(mim.getpixel((89, 25)), (255, 255, 255))
+                self.assertEqual(mim.getpixel((10, 25)), (0, 0, 0))
+
+            mirror_lbl_path = (
+                tmp_path / "datasets/dentex_fdi_seg/labels/train" / f"{mirror_img_path.stem}.txt"
+            )
+            mirror_line = mirror_lbl_path.read_text(encoding="utf-8").strip()
+            self.assertTrue(mirror_line.startswith(f"{dt.FDI_TO_IDX['26']} 0.900000 0.200000"))
+
+    def test_resolve_init_weights_transfers_fdi_to_disease(self):
+        """When init_from_fdi=True, disease loads trained FDI best.pt if available, else falls back."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            trainer = dt.DentalDualTrainer(
+                raw_dir=tmp_path / "raw",
+                datasets_root=tmp_path / "datasets",
+                exports_dir=tmp_path / "exports",
+                runs_dir=tmp_path / "runs",
+            )
+            cfg = dt.get_tier1_config("disease")
+
+            # Before FDI training exists: gracefully falls back to cfg["model"].
+            self.assertEqual(trainer.resolve_init_weights("disease", cfg), "yolo11m-seg.pt")
+
+            # Once FDI best.pt exists: automatically resolves to it, preferring final student
+            # weights over intermediate *_teacher weights even if the teacher file is present.
+            teacher_best = tmp_path / "runs/dentex_fdi_seg_teacher/weights/best.pt"
+            teacher_best.parent.mkdir(parents=True, exist_ok=True)
+            teacher_best.write_bytes(b"fake_teacher")
+            self.assertEqual(trainer.resolve_init_weights("disease", cfg), str(teacher_best))
+
+            fdi_best = tmp_path / "runs/dentex_fdi_seg/weights/best.pt"
+            fdi_best.parent.mkdir(parents=True, exist_ok=True)
+            fdi_best.write_bytes(b"fake_pt")
+            self.assertEqual(trainer.resolve_init_weights("disease", cfg), str(fdi_best))
+
+
+if __name__ == "__main__":
+    unittest.main()
