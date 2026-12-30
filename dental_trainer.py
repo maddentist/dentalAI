@@ -85,6 +85,7 @@ class DentalDualTrainer:
                 "json_filter": lambda name: "enumeration" in name and "disease" not in name,
                 "run_name": "dentex_fdi_seg",
                 "export_name": "teeth_fdi_seg.onnx",
+                "default_imgsz": 640,
             },
             "disease": {
                 "title": "Dental Pathology Segmentation (4 classes)",
@@ -94,22 +95,24 @@ class DentalDualTrainer:
                 "json_filter": lambda name: "disease" in name,
                 "run_name": "dentex_disease_seg",
                 "export_name": "disease_seg.onnx",
+                "default_imgsz": 1024,
             },
         }
 
     # -----------------------------------------------------------------------
     # 1. Download DENTEX Raw Dataset
     # -----------------------------------------------------------------------
-    def download_data(self):
+    def download_data(self, repo_id: str | None = None):
         """
         Downloads the DENTEX dataset from Hugging Face into self.raw_dir
         and extracts any .zip archives found.
         Requires: pip install huggingface_hub
         """
         self.raw_dir.mkdir(parents=True, exist_ok=True)
-        repo_id = input(
-            "Hugging Face dataset repo [default=ibrahimhamamci/DENTEX]: "
-        ).strip() or "ibrahimhamamci/DENTEX"
+        if not repo_id:
+            repo_id = input(
+                "Hugging Face dataset repo [default=ibrahimhamamci/DENTEX]: "
+            ).strip() or "ibrahimhamamci/DENTEX"
 
         log.info(f"Downloading DENTEX from '{repo_id}' into {self.raw_dir}...")
         try:
@@ -266,6 +269,9 @@ class DentalDualTrainer:
         images = {img["id"]: img for img in data["images"]}
         log.info(f"JSON contains {len(images)} images and {len(data['annotations'])} annotations.")
 
+        # Index all files under img_search_root once (avoids O(N^2) rglob per image)
+        img_index = {p.name: p for p in img_search_root.rglob("*") if p.is_file()}
+
         # Resolve image paths and verify actual PNG dimensions
         resolved_imgs = {}
         missing_imgs = 0
@@ -273,7 +279,7 @@ class DentalDualTrainer:
 
         for img_id, img_info in tqdm(images.items(), desc=f"[{key}] Checking PNGs"):
             img_name = os.path.basename(img_info["file_name"])
-            source_img = next(img_search_root.rglob(img_name), None)
+            source_img = img_index.get(img_name)
             if not source_img:
                 missing_imgs += 1
                 continue
@@ -402,7 +408,7 @@ class DentalDualTrainer:
         )
 
         # 3. Move/copy to exports_dir with the expected filename
-        dest_name = pipe.get("onnx_name", f"{key}_seg.onnx")
+        dest_name = pipe.get("export_name", f"{key}_seg.onnx")
         dest_path = exports_dir / dest_name
         shutil.copy2(exported_path, dest_path)
 
@@ -455,14 +461,17 @@ class DentalDualTrainer:
                 degrees=cfg.get("degrees", 5.0),
                 scale=cfg.get("scale", 0.3),
                 mosaic=cfg.get("mosaic", 0.0),
-                project=str(Path("runs/segment").resolve()),
+                project=project_dir,
                 name=pipe["run_name"],
                 exist_ok=True,
                 verbose=True,
             )
 
             if do_export:
-                self.export_onnx(key, imgsz=cfg["imgsz"])
+                save_dir = getattr(results, "save_dir", None)
+                best_pt = Path(save_dir) / "weights" / "best.pt" if save_dir else None
+                weights_arg = best_pt if best_pt and best_pt.exists() else None
+                self.export_onnx(key, weights_path=weights_arg, imgsz=cfg["imgsz"])
         except Exception:
             log.error(f"Pipeline '{key}' crashed:")
             log.error(traceback.format_exc())
@@ -511,8 +520,9 @@ class DentalDualTrainer:
             return
 
         if action == "5":
-            imgsz = int(input("Export imgsz [default=416]: ").strip() or 416)
+            imgsz_in = input("Export imgsz [leave blank for per-model default]: ").strip()
             for key in keys:
+                imgsz = int(imgsz_in) if imgsz_in else self.pipelines[key]["default_imgsz"]
                 self.export_onnx(key, imgsz=imgsz)
             return
 
