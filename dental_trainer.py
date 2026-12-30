@@ -142,6 +142,7 @@ class DentalDualTrainer:
         raw_dir: str | Path = "data_raw",
         datasets_root: str | Path = "datasets",
         exports_dir: str | Path = "exports",
+        runs_dir: str | Path = "runs/segment",
     ):
         """
         Initializes workspace paths and registers pipeline configurations.
@@ -150,10 +151,14 @@ class DentalDualTrainer:
             raw_dir: Path where raw Hugging Face DENTEX files are downloaded/extracted.
             datasets_root: Path where transformed YOLO-seg datasets are generated.
             exports_dir: Path where final ONNX models are saved for UI consumption.
+            runs_dir: Directory where Ultralytics training checkpoints (`weights/best.pt`) are saved.
+                Defaults to `"runs/segment"` for full backwards compatibility with both local runs
+                and existing Kaggle notebooks.
         """
         self.raw_dir = Path(raw_dir)
         self.datasets_root = Path(datasets_root)
         self.exports_dir = Path(exports_dir)
+        self.runs_dir = Path(runs_dir)
         self.exports_dir.mkdir(parents=True, exist_ok=True)
 
         # Declarative configuration for each independent YOLO11-seg training pipeline.
@@ -280,6 +285,33 @@ class DentalDualTrainer:
         log.info("No CUDA/MPS GPU detected -> falling back to CPU (workers=0)")
         return "cpu", 0
 
+    @staticmethod
+    def _prompt_int(prompt: str, default: int, min_value: int = 1) -> int:
+        """
+        Prompts for an integer CLI input, falling back cleanly to `default` when blank or invalid
+        so accidental typos never crash an interactive training session.
+
+        Args:
+            prompt: Text prompt displayed to the user in the terminal.
+            default: Fallback integer returned when input is blank, non-numeric, or below `min_value`.
+            min_value: Minimum inclusive integer accepted before falling back to `default`.
+
+        Returns:
+            int: Validated integer input or `default`.
+        """
+        raw = input(prompt).strip()
+        if not raw:
+            return default
+        try:
+            value = int(raw)
+            if value < min_value:
+                log.warning(f"Value {value} is below minimum {min_value}; using default {default}.")
+                return default
+            return value
+        except ValueError:
+            log.warning(f"Invalid integer '{raw}'; using default {default}.")
+            return default
+
     def prompt_training_config(self) -> dict:
         """
         Interactively prompts the user in CLI mode to choose a preset or custom YOLO11-seg
@@ -303,9 +335,9 @@ class DentalDualTrainer:
             return {"model": "yolo11s-seg.pt", "imgsz": 640, "batch": 2, "epochs": 50}
 
         model = input("Model [default=yolo11n-seg.pt]: ").strip() or "yolo11n-seg.pt"
-        imgsz = int(input("Image size (416 / 512 / 640) [default=640]: ").strip() or 640)
-        batch = int(input("Batch size (1 / 2 / 4 / 8) [default=2]: ").strip() or 2)
-        epochs = int(input("Epochs [default=20]: ").strip() or 20)
+        imgsz = self._prompt_int("Image size (416 / 512 / 640 / 1024) [default=640]: ", default=640, min_value=64)
+        batch = self._prompt_int("Batch size (1 / 2 / 4 / 8 / 16) [default=2]: ", default=2, min_value=1)
+        epochs = self._prompt_int("Epochs [default=20]: ", default=20, min_value=1)
         return {"model": model, "imgsz": imgsz, "batch": batch, "epochs": epochs}
 
     def prompt_pipeline_keys(self) -> list[str]:
@@ -556,13 +588,18 @@ class DentalDualTrainer:
         exports_dir = Path(self.exports_dir)
         exports_dir.mkdir(parents=True, exist_ok=True)
 
-        # Step 1: Locate best.pt automatically if the caller did not specify an explicit checkpoint path.
+        # Step 1: Locate best.pt automatically under self.runs_dir first, then fallback to CWD.
         if weights_path is None:
-            candidates = sorted(
-                Path(".").rglob(f"{pipe['run_name']}*/weights/best.pt"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
+            search_roots = [self.runs_dir, Path(".")] if self.runs_dir.exists() else [Path(".")]
+            candidates = []
+            for root in search_roots:
+                candidates = sorted(
+                    root.rglob(f"{pipe['run_name']}*/weights/best.pt"),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                if candidates:
+                    break
             if not candidates:
                 log.error(f"No best.pt found for pipeline '{key}'.")
                 return None
@@ -645,7 +682,7 @@ class DentalDualTrainer:
                 )
                 batch = adjusted
 
-        project_dir = str(Path("runs/segment").resolve())
+        project_dir = str(self.runs_dir.resolve())
 
         # Step 3: Launch Ultralytics YOLO11-seg training with dental-safe augmentation defaults
         # (no vertical flip, gentle rotation, and fliplr=0.0 by default to preserve left/right quadrants).
@@ -729,8 +766,18 @@ class DentalDualTrainer:
 
         if action == "5":
             imgsz_in = input("Export imgsz [leave blank for per-model default]: ").strip()
+            custom_imgsz = None
+            if imgsz_in:
+                try:
+                    parsed = int(imgsz_in)
+                    if parsed >= 64:
+                        custom_imgsz = parsed
+                    else:
+                        log.warning(f"Image size {parsed} is too small; using per-model defaults.")
+                except ValueError:
+                    log.warning(f"Invalid integer '{imgsz_in}'; using per-model defaults.")
             for key in keys:
-                imgsz = int(imgsz_in) if imgsz_in else self.pipelines[key]["default_imgsz"]
+                imgsz = custom_imgsz if custom_imgsz is not None else self.pipelines[key]["default_imgsz"]
                 self.export_onnx(key, imgsz=imgsz)
             return
 
