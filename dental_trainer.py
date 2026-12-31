@@ -29,6 +29,16 @@ Tier 1 Accuracy Upgrades (Kaggle `GPU T4 x2` & ONNX Runtime Web friendly):
     - Cross-task `fdi -> disease` backbone weight transfer + `yolo11m-seg` Kaggle preset.
     - Post-training per-class `AP50` and optimal F1 confidence threshold reporting (`*_eval_report.json`).
 
+Tier 2 Accuracy Upgrades (Two-Stage Native-Resolution Tooth-Crop Classifier + CLAHE):
+    - Extracts every permanent tooth at native full radiograph resolution with generous context
+      padding (`+25%` horizontal for interproximal contacts, `+30%` vertical for periapical bone),
+      letterboxed to `224x224` with consistent 8x8 CLAHE radiographic contrast normalization.
+    - Builds a leak-free radiograph-level stratified dataset combining multi-label abnormal teeth
+      and verified sound teeth (`IoU < 0.15` vs. abnormal annotations) from DENTEX's 705 disease X-rays.
+    - Trains a compact multi-label classifier (`efficientnet_b2` default, ~31 MB ONNX, with
+      `WeightedRandomSampler` + damped `BCEWithLogitsLoss` `pos_weight` to handle rare Periapical
+      Lesions) and exports `disease_crop_cls.onnx` + `disease_crop_eval_report.json`.
+
 The trained `.onnx` exports use fixed static input shapes (`dynamic=False`, `opset=12`,
 `simplify=True`) so they run directly in ONNX Runtime Web (WebGPU / WASM) inside
 `DentalInferenceService.cs` + `yoloInterop.js`.
@@ -49,11 +59,18 @@ import shutil
 import traceback
 import zipfile
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import cv2
+import numpy as np
 import torch
+import torch.nn as nn
 from PIL import Image, ImageOps
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+from torchvision import models as tv_models
+from torchvision import transforms as tv_transforms
 from tqdm import tqdm
 from ultralytics import YOLO
 
@@ -99,6 +116,32 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
 # Filename prefix applied to every pseudo-labeled image/label written to `train/`
 # so re-running pseudo-label generation cleanly replaces earlier pseudo-labels without touching GT.
 PSEUDO_FILE_PREFIX = "pseudo_"
+
+# ---------------------------------------------------------------------------
+# Tier 2 Tooth-Crop Classifier & CLAHE Preprocessing Contract
+# (MUST stay aligned with `yoloInterop.js` `classifyToothCropsFromCanvas`!)
+# ---------------------------------------------------------------------------
+
+# Fixed square input resolution in pixels for the Tier 2 per-tooth pathology classifier.
+TOOTH_CROP_SIZE = 224
+
+# Fractional bounding-box padding added on each side of a detected tooth before cropping:
+#   +25% horizontal captures mesial/distal interproximal contact points (Caries);
+#   +30% vertical captures root apices and surrounding periapical bone (Periapical Lesion).
+TOOTH_CROP_PAD_X = 0.25
+TOOTH_CROP_PAD_Y = 0.30
+
+# CLAHE (Contrast Limited Adaptive Histogram Equalization) parameters matched in JS inference.
+TOOTH_CROP_CLAHE_CLIP = 2.0
+TOOTH_CROP_CLAHE_GRID = (8, 8)
+
+# Standard ImageNet channel normalization constants used by torchvision pretrained backbones.
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
+
+# Canonical export filenames for the Tier 2 per-tooth pathology classifier.
+DISEASE_CROP_ONNX_NAME = "disease_crop_cls.onnx"
+DISEASE_CROP_REPORT_NAME = "disease_crop_eval_report.json"
 
 
 def map_disease_class(ann: dict) -> int | None:
@@ -686,6 +729,554 @@ def get_tier1_config(
         }
 
     raise ValueError(f"Unknown pipeline key '{key}'. Expected 'fdi' or 'disease'.")
+
+
+# ---------------------------------------------------------------------------
+# Pure Tier 2 Helpers (Tooth Cropping, CLAHE, Multi-Label Imbalance & Eval)
+# ---------------------------------------------------------------------------
+def compute_box_iou(
+    box_a: tuple[float, float, float, float],
+    box_b: tuple[float, float, float, float],
+) -> float:
+    """
+    Computes axis-aligned bounding-box Intersection-over-Union (IoU) in `[0.0, 1.0]`
+    for two `(x1, y1, x2, y2)` rectangles.
+
+    Args:
+        box_a: First box `(x1, y1, x2, y2)`.
+        box_b: Second box `(x1, y1, x2, y2)`.
+
+    Returns:
+        float: IoU overlap ratio in `[0.0, 1.0]`.
+    """
+    ix1 = max(box_a[0], box_b[0])
+    iy1 = max(box_a[1], box_b[1])
+    ix2 = min(box_a[2], box_b[2])
+    iy2 = min(box_a[3], box_b[3])
+
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+
+    area_a = max(0.0, box_a[2] - box_a[0]) * max(0.0, box_a[3] - box_a[1])
+    area_b = max(0.0, box_b[2] - box_b[0]) * max(0.0, box_b[3] - box_b[1])
+    union = area_a + area_b - inter
+    return inter / union if union > 0.0 else 0.0
+
+
+def compute_tooth_crop_box(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    img_w: int,
+    img_h: int,
+    pad_x: float = TOOTH_CROP_PAD_X,
+    pad_y: float = TOOTH_CROP_PAD_Y,
+) -> tuple[int, int, int, int]:
+    """
+    Expands a tooth's native-resolution bounding box by fractional horizontal/vertical margins
+    to include neighboring interproximal contacts and periapical bone, clamping cleanly inside
+    the radiograph dimensions.
+
+    Args:
+        x1, y1, x2, y2: Raw tooth bounding box in native image pixels.
+        img_w, img_h: Full panoramic radiograph dimensions in pixels.
+        pad_x: Fractional margin added to both left and right edges (default `0.25`).
+        pad_y: Fractional margin added to both top and bottom edges (default `0.30`).
+
+    Returns:
+        tuple[int, int, int, int]: Clamped integer crop box `(cx1, cy1, cx2, cy2)`.
+    """
+    bw = max(1.0, float(x2) - float(x1))
+    bh = max(1.0, float(y2) - float(y1))
+    mx = bw * pad_x
+    my = bh * pad_y
+
+    cx1 = max(0, min(img_w - 1, int(math.floor(x1 - mx))))
+    cy1 = max(0, min(img_h - 1, int(math.floor(y1 - my))))
+    cx2 = max(cx1 + 1, min(img_w, int(math.ceil(x2 + mx))))
+    cy2 = max(cy1 + 1, min(img_h, int(math.ceil(y2 + my))))
+    return cx1, cy1, cx2, cy2
+
+
+def _annotation_to_xyxy(ann: dict[str, Any], img_w: int, img_h: int) -> tuple[float, float, float, float] | None:
+    """
+    Extracts a clamped `(x1, y1, x2, y2)` pixel box from a DENTEX COCO annotation, preferring
+    explicit `bbox` (`[x, y, w, h]`) and falling back to its polygon bounds if `bbox` is absent.
+    """
+    bbox = ann.get("bbox")
+    if isinstance(bbox, list) and len(bbox) == 4:
+        x, y, w, h = (float(v) for v in bbox)
+        if w > 1.0 and h > 1.0:
+            x1 = max(0.0, min(float(img_w - 1), x))
+            y1 = max(0.0, min(float(img_h - 1), y))
+            x2 = max(x1 + 1.0, min(float(img_w), x + w))
+            y2 = max(y1 + 1.0, min(float(img_h), y + h))
+            return (x1, y1, x2, y2)
+
+    segs = ann.get("segmentation")
+    if isinstance(segs, list) and segs and isinstance(segs[0], list) and len(segs[0]) >= 6:
+        poly = max(segs, key=len)
+        xs = poly[0::2]
+        ys = poly[1::2]
+        x1 = max(0.0, min(float(img_w - 1), float(min(xs))))
+        y1 = max(0.0, min(float(img_h - 1), float(min(ys))))
+        x2 = max(x1 + 1.0, min(float(img_w), float(max(xs))))
+        y2 = max(y1 + 1.0, min(float(img_h), float(max(ys))))
+        return (x1, y1, x2, y2)
+
+    return None
+
+
+def group_disease_annotations_by_tooth(
+    annotations: list[dict[str, Any]],
+    img_w: int,
+    img_h: int,
+    iou_merge_thresh: float = 0.5,
+) -> list[dict[str, Any]]:
+    """
+    Merges multiple DENTEX pathology annotations that belong to the same physical tooth on a
+    radiograph (e.g., co-occurring `Deep Caries` + `Periapical Lesion`) into a single multi-label
+    tooth record with a 4-element binary label vector `[Impacted, Caries, Periapical, Deep Caries]`.
+
+    Args:
+        annotations: List of COCO annotations belonging to a single radiograph.
+        img_w, img_h: True pixel dimensions of that radiograph.
+        iou_merge_thresh: Minimum IoU to merge two annotations when FDI codes are absent or differ.
+
+    Returns:
+        list[dict]: Each dict has `"box"` `(x1, y1, x2, y2)`, `"labels"` (`list[int]` length 4),
+        and optional `"fdi_idx"` (`int | None`).
+    """
+    groups: list[dict[str, Any]] = []
+
+    for ann in annotations:
+        disease_idx = map_disease_class(ann)
+        if disease_idx is None:
+            continue
+        box = _annotation_to_xyxy(ann, img_w, img_h)
+        if box is None:
+            continue
+        fdi_idx = map_fdi_class(ann)
+
+        # Match against an existing tooth group by exact FDI index or high box overlap.
+        matched = None
+        for grp in groups:
+            same_fdi = fdi_idx is not None and grp["fdi_idx"] == fdi_idx
+            high_overlap = compute_box_iou(grp["box"], box) >= iou_merge_thresh
+            if same_fdi or high_overlap:
+                matched = grp
+                break
+
+        if matched is None:
+            labels = [0] * len(DISEASE_CLASSES)
+            labels[disease_idx] = 1
+            groups.append({"box": box, "labels": labels, "fdi_idx": fdi_idx})
+        else:
+            matched["labels"][disease_idx] = 1
+            # Expand group box to the union of all merged pathology boxes on this tooth.
+            bx1, by1, bx2, by2 = matched["box"]
+            matched["box"] = (
+                min(bx1, box[0]),
+                min(by1, box[1]),
+                max(bx2, box[2]),
+                max(by2, box[3]),
+            )
+
+    return groups
+
+
+def apply_radiographic_clahe(
+    gray_u8: np.ndarray,
+    clip_limit: float = TOOTH_CROP_CLAHE_CLIP,
+    tile_grid: tuple[int, int] = TOOTH_CROP_CLAHE_GRID,
+) -> np.ndarray:
+    """
+    Applies Contrast Limited Adaptive Histogram Equalization (CLAHE) to an 8-bit grayscale
+    tooth radiograph crop to enhance subtle interproximal caries and periapical radiolucencies.
+
+    Args:
+        gray_u8: 2D `uint8` grayscale image array `(H, W)`.
+        clip_limit: Contrast amplification limit (default `2.0`).
+        tile_grid: Grid of local histogram tiles `(cols, rows)` (default `(8, 8)`).
+
+    Returns:
+        np.ndarray: Enhanced 2D `uint8` grayscale array of identical shape `(H, W)`.
+    """
+    clahe = cv2.createCLAHE(clipLimit=float(clip_limit), tileGridSize=tile_grid)
+    return clahe.apply(gray_u8)
+
+
+def extract_square_clahe_tooth_crop(
+    pil_img: Image.Image,
+    box_xyxy: tuple[float, float, float, float],
+    target_size: int = TOOTH_CROP_SIZE,
+    pad_x: float = TOOTH_CROP_PAD_X,
+    pad_y: float = TOOTH_CROP_PAD_Y,
+    clip_limit: float = TOOTH_CROP_CLAHE_CLIP,
+    tile_grid: tuple[int, int] = TOOTH_CROP_CLAHE_GRID,
+) -> Image.Image:
+    """
+    Extracts a native-resolution padded crop around `box_xyxy`, letterboxes it onto a black
+    `target_size x target_size` square canvas preserving aspect ratio, applies CLAHE contrast
+    normalization on 8-bit luminance, and returns an RGB `PIL.Image`.
+
+    IMPORTANT: Keep the exact sequence (padded crop -> aspect-preserving square letterbox ->
+    8x8 CLAHE with clipLimit=2.0) synchronized with `yoloInterop.js`.
+
+    Args:
+        pil_img: Full panoramic radiograph `PIL.Image`.
+        box_xyxy: Native-resolution tooth bounding box `(x1, y1, x2, y2)`.
+        target_size: Output square crop dimension in pixels (default `224`).
+        pad_x, pad_y: Horizontal and vertical fractional padding around the tooth box.
+        clip_limit, tile_grid: CLAHE contrast enhancement parameters.
+
+    Returns:
+        Image.Image: Enhanced `target_size x target_size` RGB image ready for saving or inference.
+    """
+    img_w, img_h = pil_img.size
+    cx1, cy1, cx2, cy2 = compute_tooth_crop_box(
+        box_xyxy[0], box_xyxy[1], box_xyxy[2], box_xyxy[3],
+        img_w, img_h,
+        pad_x=pad_x, pad_y=pad_y,
+    )
+
+    # Step 1: Crop at native resolution and convert to single-channel 8-bit luminance.
+    crop_gray = pil_img.crop((cx1, cy1, cx2, cy2)).convert("L")
+    cw, ch = crop_gray.size
+
+    # Step 2: Aspect-preserving letterbox resize into a black target_size x target_size canvas.
+    scale = target_size / float(max(cw, ch))
+    new_w = max(1, min(target_size, int(round(cw * scale))))
+    new_h = max(1, min(target_size, int(round(ch * scale))))
+    resized = crop_gray.resize((new_w, new_h), Image.Resampling.BILINEAR)
+
+    canvas = Image.new("L", (target_size, target_size), color=0)
+    offset_x = (target_size - new_w) // 2
+    offset_y = (target_size - new_h) // 2
+    canvas.paste(resized, (offset_x, offset_y))
+
+    # Step 3: Apply local radiographic CLAHE enhancement and replicate to 3 RGB channels.
+    enhanced_u8 = apply_radiographic_clahe(
+        np.asarray(canvas, dtype=np.uint8),
+        clip_limit=clip_limit,
+        tile_grid=tile_grid,
+    )
+    rgb_u8 = np.stack([enhanced_u8, enhanced_u8, enhanced_u8], axis=-1)
+    return Image.fromarray(rgb_u8, mode="RGB")
+
+
+def compute_multilabel_class_weights(
+    label_matrix: list[list[int]],
+    max_pos_weight: float = 12.0,
+) -> tuple[list[float], list[float]]:
+    """
+    Computes damped `BCEWithLogitsLoss` positive-class weights AND per-sample sampling weights
+    for `WeightedRandomSampler` to counter heavy DENTEX class imbalance (e.g., ~158 Periapical
+    Lesions vs. ~15,000 sound teeth).
+
+    Args:
+        label_matrix: List of `N` multi-hot label lists of length `C` (values `0` or `1`).
+        max_pos_weight: Upper cap on per-class `pos_weight` to prevent gradient explosion.
+
+    Returns:
+        tuple[list[float], list[float]]:
+            - `pos_weights` (length `C`): Damped `min(max_pos_weight, sqrt(neg / max(1, pos)))`.
+            - `sample_weights` (length `N`): Sampling weight for each training tooth crop
+              (sound crops get weight `1.0`; diseased crops get the maximum inverse-prevalence
+              boost among their active pathologies, capped gently so sound teeth remain well-seen).
+    """
+    if not label_matrix:
+        return [1.0] * len(DISEASE_CLASSES), []
+
+    arr = np.asarray(label_matrix, dtype=np.float64)
+    n_samples, n_classes = arr.shape
+    pos_counts = arr.sum(axis=0)
+    neg_counts = n_samples - pos_counts
+
+    # Damped sqrt inverse-frequency pos_weight stabilizes rare-class gradients (Periapical Lesion).
+    pos_weights: list[float] = []
+    for c in range(n_classes):
+        pos = max(1.0, float(pos_counts[c]))
+        neg = max(1.0, float(neg_counts[c]))
+        w = min(float(max_pos_weight), math.sqrt(neg / pos))
+        pos_weights.append(round(w, 4))
+
+    # Per-sample oversampling weight: sound teeth = 1.0; abnormal teeth boosted by rarest active class.
+    sample_weights: list[float] = []
+    for row in arr:
+        active = [c for c in range(n_classes) if row[c] > 0.5]
+        if not active:
+            sample_weights.append(1.0)
+        else:
+            boost = max(pos_weights[c] for c in active)
+            sample_weights.append(round(min(8.0, max(1.5, boost)), 4))
+
+    return pos_weights, sample_weights
+
+
+def compute_binary_average_precision(
+    y_true: list[int] | np.ndarray,
+    y_score: list[float] | np.ndarray,
+) -> float:
+    """
+    Computes exact precision-recall Average Precision (AP) for a single binary class without
+    requiring `scikit-learn`.
+
+    Args:
+        y_true: Binary ground-truth labels (`0` or `1`) of length `N`.
+        y_score: Predicted class probabilities in `[0.0, 1.0]` of length `N`.
+
+    Returns:
+        float: Area under the precision-recall curve in `[0.0, 1.0]` (`0.0` if no positives exist).
+    """
+    yt = np.asarray(y_true, dtype=np.int32)
+    ys = np.asarray(y_score, dtype=np.float64)
+    total_pos = int(yt.sum())
+    if total_pos == 0 or len(yt) == 0:
+        return 0.0
+
+    # Sort predictions from highest to lowest confidence.
+    order = np.argsort(-ys, kind="mergesort")
+    yt_sorted = yt[order]
+
+    tp = np.cumsum(yt_sorted == 1)
+    fp = np.cumsum(yt_sorted == 0)
+    recalls = tp / float(total_pos)
+    precisions = tp / np.maximum(1, tp + fp)
+
+    # Compute precision envelope (monotonically non-increasing from right to left) + step area.
+    mrec = np.concatenate(([0.0], recalls, [1.0]))
+    mpre = np.concatenate(([0.0], precisions, [0.0]))
+    for i in range(len(mpre) - 2, -1, -1):
+        mpre[i] = max(mpre[i], mpre[i + 1])
+
+    change_idx = np.where(mrec[1:] != mrec[:-1])[0]
+    ap = float(np.sum((mrec[change_idx + 1] - mrec[change_idx]) * mpre[change_idx + 1]))
+    return max(0.0, min(1.0, ap))
+
+
+def compute_multilabel_eval_metrics(
+    y_true: np.ndarray | list[list[int]],
+    y_probs: np.ndarray | list[list[float]],
+    class_names: list[str] | None = None,
+    num_bins: int = 200,
+) -> dict[str, Any]:
+    """
+    Evaluates a multi-label tooth-crop classifier across all pathology classes, computing per-class
+    Average Precision (AP), optimal F1 confidence thresholds, and macro Precision/Recall/AP in a
+    schema directly compatible with DentalAI's `ModelEvalReport` and `ModelInfoDialog`.
+
+    Args:
+        y_true: Binary target matrix of shape `(N, C)`.
+        y_probs: Predicted sigmoid probability matrix of shape `(N, C)`.
+        class_names: Ordered class names (defaults to `DISEASE_CLASSES`).
+        num_bins: Number of candidate confidence thresholds swept in `[0.05, 0.95]`.
+
+    Returns:
+        dict[str, Any]: Structured evaluation dictionary ready to save as `disease_crop_eval_report.json`.
+    """
+    names = class_names or DISEASE_CLASSES
+    yt = np.asarray(y_true, dtype=np.int32)
+    yp = np.asarray(y_probs, dtype=np.float64)
+    n_samples, n_classes = yt.shape if yt.ndim == 2 else (0, len(names))
+
+    conf_grid = np.linspace(0.05, 0.95, max(10, num_bins))
+    per_class_ap: dict[str, float] = {}
+    optimal_thresholds: dict[str, dict[str, float]] = {}
+
+    aps: list[float] = []
+    best_precs: list[float] = []
+    best_recs: list[float] = []
+    best_f1s: list[float] = []
+    best_confs: list[float] = []
+
+    for c in range(min(n_classes, len(names))):
+        cname = names[c]
+        col_true = yt[:, c] if n_samples > 0 else np.array([], dtype=np.int32)
+        col_prob = yp[:, c] if n_samples > 0 else np.array([], dtype=np.float64)
+
+        ap = compute_binary_average_precision(col_true, col_prob)
+        per_class_ap[cname] = round(ap, 4)
+        aps.append(ap)
+
+        best_f1 = 0.0
+        best_conf = 0.25
+        best_p = 0.0
+        best_r = 0.0
+
+        total_pos = int(col_true.sum())
+        if total_pos > 0:
+            for thr in conf_grid:
+                preds = (col_prob >= thr).astype(np.int32)
+                tp = int(((preds == 1) & (col_true == 1)).sum())
+                fp = int(((preds == 1) & (col_true == 0)).sum())
+                fn = total_pos - tp
+                prec = tp / float(tp + fp) if (tp + fp) > 0 else 0.0
+                rec = tp / float(tp + fn) if (tp + fn) > 0 else 0.0
+                f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+                if f1 > best_f1:
+                    best_f1 = f1
+                    best_conf = float(thr)
+                    best_p = prec
+                    best_r = rec
+
+        optimal_thresholds[cname] = {
+            "best_f1": round(best_f1, 4),
+            "best_conf": round(best_conf, 4),
+        }
+        best_precs.append(best_p)
+        best_recs.append(best_r)
+        best_f1s.append(best_f1)
+        best_confs.append(best_conf)
+
+    mean_ap = round(sum(aps) / len(aps), 4) if aps else 0.0
+    mean_prec = round(sum(best_precs) / len(best_precs), 4) if best_precs else 0.0
+    mean_rec = round(sum(best_recs) / len(best_recs), 4) if best_recs else 0.0
+    if best_f1s:
+        optimal_thresholds["_macro"] = {
+            "mean_best_f1": round(sum(best_f1s) / len(best_f1s), 4),
+            "mean_best_conf": round(sum(best_confs) / len(best_confs), 4),
+        }
+
+    return {
+        "pipeline": "disease_crop",
+        "mode": "tooth_crop",
+        "imgsz": TOOTH_CROP_SIZE,
+        "trained_at_utc": datetime.now(timezone.utc).isoformat(),
+        "val_tooth_crops": int(n_samples),
+        "box": {
+            "mAP50": mean_ap,
+            "mAP50_95": mean_ap,
+            "precision": mean_prec,
+            "recall": mean_rec,
+        },
+        "per_class_box_ap50": per_class_ap,
+        "optimal_conf_thresholds": optimal_thresholds,
+    }
+
+
+def build_tooth_crop_model(
+    backbone: str = "efficientnet_b2",
+    num_classes: int = len(DISEASE_CLASSES),
+    pretrained: bool = True,
+) -> nn.Module:
+    """
+    Constructs a multi-label PyTorch CNN classifier for Tier 2 native-resolution tooth crops.
+
+    Supported backbones:
+        - `"efficientnet_b2"` (default): ~31 MB ONNX, opset-12 rock-solid, strong on medical X-rays.
+        - `"efficientnet_b0"`: ~16 MB ONNX, ultra-lightweight browser footprint.
+        - `"convnext_tiny"`: ~109 MB ONNX, strong modern ConvNet representation.
+        - `"resnet34"`: ~84 MB ONNX, classic residual baseline.
+
+    Args:
+        backbone: Architecture slug.
+        num_classes: Output logit count (default `4` for DENTEX pathologies).
+        pretrained: When True, initializes from ImageNet-1K pretrained torchvision weights.
+
+    Returns:
+        nn.Module: Classifier outputting raw logits of shape `(B, num_classes)`.
+    """
+    key = backbone.lower().strip()
+    if key == "efficientnet_b2":
+        weights = tv_models.EfficientNet_B2_Weights.DEFAULT if pretrained else None
+        model = tv_models.efficientnet_b2(weights=weights)
+        in_features = model.classifier[1].in_features
+        model.classifier = nn.Sequential(nn.Dropout(p=0.3, inplace=True), nn.Linear(in_features, num_classes))
+        return model
+
+    if key == "efficientnet_b0":
+        weights = tv_models.EfficientNet_B0_Weights.DEFAULT if pretrained else None
+        model = tv_models.efficientnet_b0(weights=weights)
+        in_features = model.classifier[1].in_features
+        model.classifier = nn.Sequential(nn.Dropout(p=0.25, inplace=True), nn.Linear(in_features, num_classes))
+        return model
+
+    if key == "convnext_tiny":
+        weights = tv_models.ConvNeXt_Tiny_Weights.DEFAULT if pretrained else None
+        model = tv_models.convnext_tiny(weights=weights)
+        in_features = model.classifier[2].in_features
+        model.classifier[2] = nn.Linear(in_features, num_classes)
+        return model
+
+    if key == "resnet34":
+        weights = tv_models.ResNet34_Weights.DEFAULT if pretrained else None
+        model = tv_models.resnet34(weights=weights)
+        in_features = model.fc.in_features
+        model.fc = nn.Sequential(nn.Dropout(p=0.3), nn.Linear(in_features, num_classes))
+        return model
+
+    raise ValueError(
+        f"Unsupported tooth-crop backbone '{backbone}'. "
+        "Choose one of: efficientnet_b2, efficientnet_b0, convnext_tiny, resnet34."
+    )
+
+
+class _SigmoidExportWrapper(nn.Module):
+    """Wraps a raw-logit classifier during ONNX export so browser inference receives `[0, 1]` probabilities."""
+
+    def __init__(self, base_model: nn.Module):
+        super().__init__()
+        self.base_model = base_model
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.sigmoid(self.base_model(x))
+
+
+class ToothCropDataset(Dataset):
+    """
+    PyTorch Dataset loading pre-extracted CLAHE `224x224` panoramic tooth crops and their 4-class
+    multi-hot pathology targets from `manifest.json`.
+    """
+
+    def __init__(
+        self,
+        dataset_dir: Path,
+        records: list[dict[str, Any]],
+        crop_size: int = TOOTH_CROP_SIZE,
+        is_train: bool = True,
+    ):
+        self.dataset_dir = Path(dataset_dir)
+        self.records = records
+        self.is_train = is_train
+
+        if is_train:
+            # Dental-safe augmentations: horizontal flip (symmetric pathologies), mild rotation/scale,
+            # radiographic exposure jitter, and mild random erasing to improve generalization.
+            self.transform = tv_transforms.Compose([
+                tv_transforms.Resize((crop_size, crop_size)),
+                tv_transforms.RandomHorizontalFlip(p=0.5),
+                tv_transforms.RandomAffine(
+                    degrees=10.0,
+                    translate=(0.06, 0.06),
+                    scale=(0.90, 1.10),
+                    fill=0,
+                ),
+                tv_transforms.ColorJitter(brightness=0.20, contrast=0.20),
+                tv_transforms.ToTensor(),
+                tv_transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+                tv_transforms.RandomErasing(p=0.15, scale=(0.02, 0.10), value=0.0),
+            ])
+        else:
+            self.transform = tv_transforms.Compose([
+                tv_transforms.Resize((crop_size, crop_size)),
+                tv_transforms.ToTensor(),
+                tv_transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+            ])
+
+    def __len__(self) -> int:
+        return len(self.records)
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        rec = self.records[idx]
+        img_path = self.dataset_dir / rec["file"]
+        with Image.open(img_path) as im:
+            rgb = im.convert("RGB")
+        tensor_x = self.transform(rgb)
+        tensor_y = torch.tensor(rec["labels"], dtype=torch.float32)
+        return tensor_x, tensor_y
 
 
 # ---------------------------------------------------------------------------
@@ -1619,6 +2210,7 @@ class DentalDualTrainer:
             "pipeline": key,
             "weights": str(resolved_weights),
             "imgsz": eval_imgsz,
+            "trained_at_utc": datetime.now(timezone.utc).isoformat(),
             "box": {
                 "mAP50": _safe_float(box_m, "map50"),
                 "mAP50_95": _safe_float(box_m, "map"),
@@ -2043,6 +2635,576 @@ class DentalDualTrainer:
         return summary
 
     # -----------------------------------------------------------------------
+    # 6. Tier 2: Two-Stage Native-Resolution Tooth-Crop Classifier + CLAHE
+    # -----------------------------------------------------------------------
+    def resolve_fdi_inference_model(self, fdi_weights: Path | str | None = None) -> Path | None:
+        """
+        Locates an FDI tooth segmentation model usable for extracting sound tooth crops from
+        DENTEX's 705 disease X-rays. Checks in priority order:
+            1. Explicit `fdi_weights` argument (`.pt` or `.onnx`).
+            2. Newest trained `dentex_fdi_seg*/weights/best.pt` via `find_latest_weights("fdi")`.
+            3. Already-exported `self.exports_dir / "teeth_fdi_seg.onnx"` (lets Kaggle Tier 2
+               sessions reuse a previously exported FDI model without re-training FDI!).
+
+        Args:
+            fdi_weights: Optional explicit path to an FDI `.pt` or `.onnx` model.
+
+        Returns:
+            Path | None: Resolved model path, or `None` if no FDI model exists locally.
+        """
+        if fdi_weights is not None:
+            explicit = Path(fdi_weights)
+            if explicit.exists():
+                return explicit
+            log.warning(f"[tier2] Explicit fdi_weights not found: {explicit}")
+
+        latest_pt = self.find_latest_weights("fdi")
+        if latest_pt is not None and latest_pt.exists():
+            return latest_pt
+
+        exported_onnx = self.exports_dir / self.pipelines["fdi"]["export_name"]
+        if exported_onnx.exists():
+            return exported_onnx
+
+        return None
+
+    def prepare_disease_crop_dataset(
+        self,
+        fdi_weights: Path | str | None = None,
+        val_ratio: float = 0.2,
+        seed: int = 42,
+        crop_size: int = TOOTH_CROP_SIZE,
+        fdi_imgsz: int = 640,
+        fdi_conf: float = 0.45,
+        sound_max_iou: float = 0.15,
+        device: Any = None,
+        batch_size: int = 8,
+    ) -> Path | None:
+        """
+        Builds a leak-free, radiograph-level stratified tooth-crop classification dataset from
+        DENTEX's 705 `quadrant-enumeration-disease` panoramic radiographs:
+
+            1. Splits the 705 radiographs into `train` (80%) and `val` (20%) BEFORE cropping
+               using `stratified_train_val_split` so teeth from the same patient never cross splits.
+            2. Groups overlapping abnormal annotations per tooth into multi-label `[0/1 x 4]` targets.
+            3. Runs the trained FDI tooth detector over all 705 X-rays to locate every tooth,
+               labeling detections with `max_IoU < sound_max_iou` against all abnormal teeth on
+               that X-ray as **verified sound teeth** `[0, 0, 0, 0]`.
+            4. Saves native-resolution `+25% X / +30% Y` padded, `crop_size x crop_size` letterboxed,
+               CLAHE-enhanced PNG crops + `manifest.json` under `datasets_root/dentex_disease_crops`.
+
+        Args:
+            fdi_weights: Path to trained FDI `best.pt` or `teeth_fdi_seg.onnx` (auto-resolved if `None`).
+            val_ratio: Validation fraction of radiographs (default `0.2`).
+            seed: Random seed matching Tier 1 splits for apples-to-apples comparison.
+            crop_size: Square crop dimension in pixels (default `224`).
+            fdi_imgsz: Input resolution passed to the FDI detector (default `640`).
+            fdi_conf: Confidence threshold for FDI detections used as sound-tooth candidates.
+            sound_max_iou: Maximum IoU with any abnormal tooth allowed to treat a tooth as Sound.
+            device: Optional PyTorch device for FDI inference.
+            batch_size: Radiographs per batch during FDI tooth discovery.
+
+        Returns:
+            Path | None: Path to generated `manifest.json`, or `None` on failure.
+        """
+        fdi_model_path = self.resolve_fdi_inference_model(fdi_weights)
+        if fdi_model_path is None:
+            log.error(
+                "[tier2] No FDI model found (expected dentex_fdi_seg/weights/best.pt or "
+                "exports/teeth_fdi_seg.onnx). Train FDI first or pass fdi_weights=..."
+            )
+            return None
+
+        # Step 1: Locate DENTEX's training_data disease JSON and verify PNG dimensions.
+        jsons = sorted(self.raw_dir.rglob("*.json"))
+        train_jsons = [j for j in jsons if "training_data" in [p.lower() for p in j.parts]]
+        search_pool = train_jsons if train_jsons else jsons
+        disease_filter = self.pipelines["disease"]["json_filter"]
+        target_json = next((j for j in search_pool if disease_filter(j.name.lower())), None)
+        if target_json is None:
+            log.error(f"[tier2] Could not find DENTEX disease JSON under {self.raw_dir}")
+            return None
+
+        img_search_root = target_json.parent
+        with open(target_json, encoding="utf-8") as f:
+            data = json.load(f)
+
+        images = {img["id"]: img for img in data["images"]}
+        img_index = {
+            p.name: p
+            for p in img_search_root.rglob("*")
+            if p.is_file() and not any(part.startswith(".") for part in p.parts)
+        }
+
+        anns_by_img: dict[int, list[dict[str, Any]]] = {}
+        for ann in data["annotations"]:
+            anns_by_img.setdefault(ann["image_id"], []).append(ann)
+
+        # Resolve image paths and group multi-label abnormal teeth per radiograph.
+        resolved_imgs: dict[int, tuple[Path, str, int, int]] = {}
+        abnormal_by_img: dict[int, list[dict[str, Any]]] = {}
+        image_classes: dict[int, set[int]] = {}
+
+        for img_id, img_info in images.items():
+            img_name = os.path.basename(img_info["file_name"])
+            src = img_index.get(img_name)
+            if src is None:
+                continue
+            with Image.open(src) as im:
+                actual_w, actual_h = im.size
+            grouped = group_disease_annotations_by_tooth(
+                anns_by_img.get(img_id, []), actual_w, actual_h
+            )
+            if not grouped:
+                continue
+            resolved_imgs[img_id] = (src, img_name, actual_w, actual_h)
+            abnormal_by_img[img_id] = grouped
+            cls_present = {
+                c for grp in grouped for c, flag in enumerate(grp["labels"]) if flag == 1
+            }
+            image_classes[img_id] = cls_present
+
+        # Step 2: Radiograph-level stratified 80/20 split (ZERO patient leakage!).
+        train_img_ids, val_img_ids = stratified_train_val_split(
+            image_classes, val_ratio=val_ratio, seed=seed
+        )
+        all_img_ids = train_img_ids + sorted(val_img_ids)
+
+        crop_dir = self.datasets_root / "dentex_disease_crops"
+        if crop_dir.exists():
+            shutil.rmtree(crop_dir)
+        (crop_dir / "train").mkdir(parents=True, exist_ok=True)
+        (crop_dir / "val").mkdir(parents=True, exist_ok=True)
+
+        log.info(
+            f"\n=== [Tier 2] Extracting Native-Resolution CLAHE Tooth Crops ===\n"
+            f"fdi_model={fdi_model_path} | radiographs={len(all_img_ids)} "
+            f"(train={len(train_img_ids)}, val={len(val_img_ids)}) | crop_size={crop_size}"
+        )
+
+        # Step 3: Run FDI detector in batches to discover every sound tooth on the 705 X-rays.
+        pred_device = device[0] if isinstance(device, list) and device else device
+        fdi_model = YOLO(str(fdi_model_path), task="segment")
+        detected_boxes_by_img: dict[int, list[tuple[float, float, float, float]]] = {}
+
+        for start in tqdm(
+            range(0, len(all_img_ids), max(1, batch_size)),
+            desc="[tier2] Locating all teeth via FDI",
+        ):
+            chunk_ids = all_img_ids[start : start + max(1, batch_size)]
+            chunk_paths = [str(resolved_imgs[iid][0]) for iid in chunk_ids]
+            # ONNXRuntime inference prefers single-image or CPU/GPU predict cleanly.
+            is_onnx = fdi_model_path.suffix.lower() == ".onnx"
+            if is_onnx:
+                results = [
+                    fdi_model.predict(
+                        source=p, imgsz=fdi_imgsz, conf=fdi_conf, iou=0.45,
+                        device=pred_device, verbose=False,
+                    )[0]
+                    for p in chunk_paths
+                ]
+            else:
+                results = fdi_model.predict(
+                    source=chunk_paths, imgsz=fdi_imgsz, conf=fdi_conf, iou=0.45,
+                    device=pred_device, verbose=False,
+                )
+
+            for iid, res in zip(chunk_ids, results):
+                boxes_list: list[tuple[float, float, float, float]] = []
+                if res.boxes is not None and len(res.boxes) > 0:
+                    for xyxy in res.boxes.xyxy.cpu().tolist():
+                        boxes_list.append((float(xyxy[0]), float(xyxy[1]), float(xyxy[2]), float(xyxy[3])))
+                detected_boxes_by_img[iid] = boxes_list
+
+        # Step 4: Extract and save CLAHE square crops for every abnormal & verified-sound tooth.
+        train_records: list[dict[str, Any]] = []
+        val_records: list[dict[str, Any]] = []
+        stats = Counter()
+
+        for iid in tqdm(all_img_ids, desc="[tier2] Writing CLAHE tooth crops"):
+            src_path, img_name, _, _ = resolved_imgs[iid]
+            split_name = "val" if iid in val_img_ids else "train"
+            target_records = val_records if split_name == "val" else train_records
+            stem = Path(img_name).stem
+
+            abnormal_groups = abnormal_by_img[iid]
+            abnormal_boxes = [g["box"] for g in abnormal_groups]
+
+            with Image.open(src_path) as full_im:
+                # 4a. Save every ground-truth abnormal tooth (multi-label).
+                for idx, grp in enumerate(abnormal_groups):
+                    crop_im = extract_square_clahe_tooth_crop(
+                        full_im, grp["box"], target_size=crop_size
+                    )
+                    rel_file = f"{split_name}/{stem}_abn_{idx}.png"
+                    crop_im.save(crop_dir / rel_file)
+                    target_records.append({
+                        "file": rel_file,
+                        "image_id": iid,
+                        "is_abnormal": True,
+                        "labels": grp["labels"],
+                    })
+                    stats[f"{split_name}_abnormal"] += 1
+                    for c, flag in enumerate(grp["labels"]):
+                        if flag:
+                            stats[f"{split_name}_cls_{c}"] += 1
+
+                # 4b. Save FDI-detected teeth strictly outside any abnormal tooth (max IoU < sound_max_iou).
+                sound_idx = 0
+                for det_box in detected_boxes_by_img.get(iid, []):
+                    max_iou = max((compute_box_iou(det_box, ab) for ab in abnormal_boxes), default=0.0)
+                    if max_iou >= sound_max_iou:
+                        continue
+                    crop_im = extract_square_clahe_tooth_crop(
+                        full_im, det_box, target_size=crop_size
+                    )
+                    rel_file = f"{split_name}/{stem}_snd_{sound_idx}.png"
+                    crop_im.save(crop_dir / rel_file)
+                    target_records.append({
+                        "file": rel_file,
+                        "image_id": iid,
+                        "is_abnormal": False,
+                        "labels": [0] * len(DISEASE_CLASSES),
+                    })
+                    sound_idx += 1
+                    stats[f"{split_name}_sound"] += 1
+
+        manifest = {
+            "crop_size": crop_size,
+            "pad_x": TOOTH_CROP_PAD_X,
+            "pad_y": TOOTH_CROP_PAD_Y,
+            "clahe_clip": TOOTH_CROP_CLAHE_CLIP,
+            "clahe_grid": list(TOOTH_CROP_CLAHE_GRID),
+            "classes": DISEASE_CLASSES,
+            "train": train_records,
+            "val": val_records,
+        }
+        manifest_path = crop_dir / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+        log.info(
+            f"[tier2] Tooth-crop dataset ready -> {manifest_path}\n"
+            f"  train: {len(train_records)} crops (abnormal={stats['train_abnormal']}, sound={stats['train_sound']})\n"
+            f"  val:   {len(val_records)} crops (abnormal={stats['val_abnormal']}, sound={stats['val_sound']})"
+        )
+        cls_summary = " | ".join(
+            f"{DISEASE_CLASSES[c]}(tr={stats[f'train_cls_{c}']}, val={stats[f'val_cls_{c}']})"
+            for c in range(len(DISEASE_CLASSES))
+        )
+        log.info(f"[tier2] Per-pathology crop balance: {cls_summary}")
+        return manifest_path
+
+    def export_disease_crop_onnx(
+        self,
+        model: nn.Module,
+        crop_size: int = TOOTH_CROP_SIZE,
+    ) -> Path:
+        """
+        Exports a trained Tier 2 tooth-crop classifier wrapped with `Sigmoid` to a static-shape
+        `[1, 3, crop_size, crop_size]` opset-12 ONNX model at `self.exports_dir / disease_crop_cls.onnx`.
+
+        Args:
+            model: Trained PyTorch classifier returning raw logits `(B, 4)`.
+            crop_size: Square crop dimension in pixels (default `224`).
+
+        Returns:
+            Path: Destination path of the exported `.onnx` model.
+        """
+        self.exports_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = self.exports_dir / DISEASE_CROP_ONNX_NAME
+
+        wrapper = _SigmoidExportWrapper(model).cpu().eval()
+        dummy = torch.zeros(1, 3, crop_size, crop_size, dtype=torch.float32)
+
+        # Prefer legacy TorchScript ONNX exporter on PyTorch 2.x for clean opset-12 web compatibility.
+        export_kwargs: dict[str, Any] = {
+            "opset_version": 12,
+            "input_names": ["images"],
+            "output_names": ["probs"],
+            "do_constant_folding": True,
+        }
+        try:
+            torch.onnx.export(wrapper, dummy, str(dest_path), dynamo=False, **export_kwargs)
+        except TypeError:
+            torch.onnx.export(wrapper, dummy, str(dest_path), **export_kwargs)
+
+        # Simplify the ONNX graph when onnxslim is installed (already bundled with Ultralytics).
+        try:
+            import onnxslim
+            slim_model = onnxslim.slim(str(dest_path))
+            if slim_model is not None:
+                import onnx
+                onnx.save(slim_model, str(dest_path))
+        except Exception:
+            pass
+
+        size_mb = dest_path.stat().st_size / (1024 ** 2)
+        log.info(f"[tier2] Exported tooth-crop classifier ONNX -> {dest_path} ({size_mb:.1f} MB)")
+        return dest_path
+
+    def train_disease_crop_classifier(
+        self,
+        backbone: str = "efficientnet_b2",
+        crop_size: int = TOOTH_CROP_SIZE,
+        epochs: int = 30,
+        batch_size: int = 32,
+        lr: float = 3e-4,
+        weight_decay: float = 1e-2,
+        patience: int = 8,
+        device: Any = None,
+        workers: int = 4,
+        do_export: bool = True,
+    ) -> dict[str, Any] | None:
+        """
+        Trains the Tier 2 multi-label native-resolution tooth-crop pathology classifier with
+        imbalance-aware sampling (`WeightedRandomSampler`) and damped `BCEWithLogitsLoss`,
+        selects the best checkpoint by macro validation Average Precision (mAP), writes
+        `disease_crop_eval_report.json`, and exports `disease_crop_cls.onnx`.
+
+        Args:
+            backbone: Torchvision architecture (`"efficientnet_b2"`, `"efficientnet_b0"`,
+                `"convnext_tiny"`, or `"resnet34"`).
+            crop_size: Square crop dimension in pixels (default `224`).
+            epochs: Maximum training epochs (default `30`).
+            batch_size: Mini-batch size (default `32`).
+            lr: Initial AdamW learning rate (default `3e-4`).
+            weight_decay: AdamW weight decay (default `1e-2`).
+            patience: Early-stopping patience measured on macro validation AP (default `8`).
+            device: PyTorch device spec (auto-detected if `None`).
+            workers: DataLoader worker count.
+            do_export: When True, exports `disease_crop_cls.onnx` from the best checkpoint.
+
+        Returns:
+            dict[str, Any] | None: Evaluation report dictionary, or `None` if manifest was missing.
+        """
+        crop_dir = self.datasets_root / "dentex_disease_crops"
+        manifest_path = crop_dir / "manifest.json"
+        if not manifest_path.exists():
+            log.error(f"[tier2] Missing {manifest_path}. Run prepare_disease_crop_dataset() first!")
+            return None
+
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        train_records = manifest["train"]
+        val_records = manifest["val"]
+        if not train_records or not val_records:
+            log.error("[tier2] Tooth-crop manifest has empty train or val split.")
+            return None
+
+        # Step 1: Select compute device (use single CUDA GPU 0 cleanly; batch=32 on 224x224 flies on 1 T4).
+        if device is None:
+            device, workers = self.detect_device()
+        if isinstance(device, list):
+            torch_device = torch.device(f"cuda:{device[0]}" if device else "cpu")
+        elif isinstance(device, int):
+            torch_device = torch.device(f"cuda:{device}")
+        else:
+            torch_device = torch.device(str(device))
+
+        use_amp = torch_device.type == "cuda"
+        num_workers = workers if torch_device.type != "cpu" else 0
+
+        # Step 2: Build datasets, imbalance-aware WeightedRandomSampler, and damped BCE loss.
+        train_ds = ToothCropDataset(crop_dir, train_records, crop_size=crop_size, is_train=True)
+        val_ds = ToothCropDataset(crop_dir, val_records, crop_size=crop_size, is_train=False)
+
+        pos_weights, sample_weights = compute_multilabel_class_weights(
+            [r["labels"] for r in train_records]
+        )
+        sampler = WeightedRandomSampler(
+            weights=torch.tensor(sample_weights, dtype=torch.double),
+            num_samples=len(train_records),
+            replacement=True,
+        )
+
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=batch_size,
+            sampler=sampler,
+            num_workers=num_workers,
+            pin_memory=use_amp,
+            drop_last=len(train_records) >= batch_size,
+        )
+        val_loader = DataLoader(
+            val_ds,
+            batch_size=batch_size * 2,
+            shuffle=False,
+            num_workers=num_workers,
+            pin_memory=use_amp,
+        )
+
+        model = build_tooth_crop_model(backbone=backbone, num_classes=len(DISEASE_CLASSES), pretrained=True)
+        model.to(torch_device)
+
+        pos_weight_tensor = torch.tensor(pos_weights, dtype=torch.float32, device=torch_device)
+        criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight_tensor)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs), eta_min=1e-6)
+        scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+
+        run_dir = self.runs_dir / "dentex_disease_crop_cls" / "weights"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        best_pt_path = run_dir / "best.pt"
+
+        log.info(
+            f"\n=== [Tier 2] Training Tooth-Crop Pathology Classifier ===\n"
+            f"backbone={backbone} | crop_size={crop_size} | epochs={epochs} | batch={batch_size} | "
+            f"lr={lr} | device={torch_device} | pos_weights={pos_weights}"
+        )
+
+        best_val_ap = -1.0
+        epochs_no_improve = 0
+        best_report: dict[str, Any] | None = None
+
+        # Step 3: Training & validation loop selecting checkpoint strictly by macro validation AP.
+        for epoch in range(1, epochs + 1):
+            model.train()
+            running_loss = 0.0
+            seen_batches = 0
+
+            for xb, yb in train_loader:
+                xb = xb.to(torch_device, non_blocking=use_amp)
+                yb = yb.to(torch_device, non_blocking=use_amp)
+
+                optimizer.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", enabled=use_amp):
+                    logits = model(xb)
+                    loss = criterion(logits, yb)
+
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
+
+                running_loss += float(loss.item())
+                seen_batches += 1
+
+            scheduler.step()
+            avg_loss = running_loss / max(1, seen_batches)
+
+            # Evaluate on full untouched patient-stratified validation set.
+            model.eval()
+            all_true: list[np.ndarray] = []
+            all_probs: list[np.ndarray] = []
+            with torch.no_grad():
+                for xb, yb in val_loader:
+                    xb = xb.to(torch_device, non_blocking=use_amp)
+                    with torch.amp.autocast("cuda", enabled=use_amp):
+                        probs = torch.sigmoid(model(xb))
+                    all_true.append(yb.numpy().astype(np.int32))
+                    all_probs.append(probs.float().cpu().numpy())
+
+            y_true_val = np.concatenate(all_true, axis=0)
+            y_probs_val = np.concatenate(all_probs, axis=0)
+            report = compute_multilabel_eval_metrics(y_true_val, y_probs_val, DISEASE_CLASSES)
+            val_map = float(report["box"]["mAP50"])
+
+            per_cls_log = " | ".join(
+                f"{k}={v:.3f}" for k, v in report["per_class_box_ap50"].items()
+            )
+            log.info(
+                f"[tier2] Epoch {epoch:02d}/{epochs} | loss={avg_loss:.4f} | "
+                f"val mAP={val_map:.4f} ({per_cls_log})"
+            )
+
+            if val_map > best_val_ap:
+                best_val_ap = val_map
+                epochs_no_improve = 0
+                best_report = report
+                best_report["backbone"] = backbone
+                best_report["imgsz"] = crop_size
+                best_report["weights"] = str(best_pt_path)
+                torch.save(
+                    {"backbone": backbone, "crop_size": crop_size, "state_dict": model.state_dict()},
+                    best_pt_path,
+                )
+            else:
+                epochs_no_improve += 1
+                if epochs_no_improve >= patience:
+                    log.info(f"[tier2] Early stopping triggered after {patience} epochs without mAP improvement.")
+                    break
+
+        if best_report is None:
+            return None
+
+        # Step 4: Save disease_crop_eval_report.json and export best checkpoint to static ONNX.
+        self.exports_dir.mkdir(parents=True, exist_ok=True)
+        report_path = self.exports_dir / DISEASE_CROP_REPORT_NAME
+        report_path.write_text(json.dumps(best_report, indent=2), encoding="utf-8")
+        log.info(f"[tier2] Best val mAP={best_val_ap:.4f} | Saved report -> {report_path}")
+
+        opt = best_report["optimal_conf_thresholds"]
+        for cname in DISEASE_CLASSES:
+            ap = best_report["per_class_box_ap50"].get(cname, 0.0)
+            info = opt.get(cname, {})
+            log.info(
+                f"  - {cname:<18s} | AP={ap:.4f} | "
+                f"Best F1={info.get('best_f1', 0.0):.4f} @ conf={info.get('best_conf', 0.25):.3f}"
+            )
+
+        if do_export and best_pt_path.exists():
+            ckpt = torch.load(best_pt_path, map_location="cpu", weights_only=True)
+            best_model = build_tooth_crop_model(backbone=backbone, num_classes=len(DISEASE_CLASSES), pretrained=False)
+            best_model.load_state_dict(ckpt["state_dict"])
+            self.export_disease_crop_onnx(best_model, crop_size=crop_size)
+
+        return best_report
+
+    def run_tier2_pipeline(
+        self,
+        backbone: str = "efficientnet_b2",
+        crop_size: int = TOOTH_CROP_SIZE,
+        epochs: int = 30,
+        batch_size: int = 32,
+        lr: float = 3e-4,
+        fdi_weights: Path | str | None = None,
+        fdi_imgsz: int = 640,
+        val_ratio: float = 0.2,
+        seed: int = 42,
+    ) -> dict[str, Any]:
+        """
+        End-to-end Tier 2 orchestrator: extracts native-resolution CLAHE tooth crops from DENTEX's
+        705 disease X-rays (reusing an existing FDI `best.pt` or `teeth_fdi_seg.onnx`), trains
+        the multi-label pathology classifier, saves `disease_crop_eval_report.json`, and exports
+        `disease_crop_cls.onnx`.
+
+        Args:
+            backbone: Torchvision backbone (`"efficientnet_b2"` default).
+            crop_size: Square crop dimension in pixels (default `224`).
+            epochs: Maximum classifier epochs (default `30`).
+            batch_size: Mini-batch size (default `32`).
+            lr: Initial AdamW learning rate (default `3e-4`).
+            fdi_weights: Optional explicit path to FDI `best.pt` or `teeth_fdi_seg.onnx`.
+            fdi_imgsz: FDI model input resolution (default `640`).
+            val_ratio: Radiograph-level stratified validation fraction (default `0.2`).
+            seed: Random seed (default `42`).
+
+        Returns:
+            dict[str, Any]: Summary containing `manifest_path` and `eval_report`.
+        """
+        device, workers = self.detect_device()
+        manifest_path = self.prepare_disease_crop_dataset(
+            fdi_weights=fdi_weights,
+            val_ratio=val_ratio,
+            seed=seed,
+            crop_size=crop_size,
+            fdi_imgsz=fdi_imgsz,
+            device=device,
+        )
+        if manifest_path is None:
+            return {"manifest_path": None, "eval_report": None}
+
+        report = self.train_disease_crop_classifier(
+            backbone=backbone,
+            crop_size=crop_size,
+            epochs=epochs,
+            batch_size=batch_size,
+            lr=lr,
+            device=device,
+            workers=workers,
+            do_export=True,
+        )
+        return {"manifest_path": str(manifest_path), "eval_report": report}
+
+    # -----------------------------------------------------------------------
     # Interactive CLI Menu (for Local Execution)
     # -----------------------------------------------------------------------
     def run_cli(self):
@@ -2062,10 +3224,17 @@ class DentalDualTrainer:
         print("6. Tier 1 Full Run (Stratified + FDI Mirror + Pseudo-Labels + FDI->Disease Transfer)")
         print("7. Generate FDI Pseudo-Labels ONLY (from existing FDI best.pt)")
         print("8. Evaluate ONLY (per-class AP50 & optimal F1 confidence thresholds)")
-        action = input("Select action [1-8, default=4]: ").strip() or "4"
+        print("9. Tier 2 Tooth-Crop Pathology Classifier + CLAHE (EfficientNet-B2 -> disease_crop_cls.onnx)")
+        action = input("Select action [1-9, default=4]: ").strip() or "4"
 
         if action == "1":
             self.download_data()
+            return
+
+        if action == "9":
+            backbone = input("Backbone (efficientnet_b2 / efficientnet_b0 / convnext_tiny) [default=efficientnet_b2]: ").strip() or "efficientnet_b2"
+            epochs = self._prompt_int("Epochs [default=30]: ", default=30, min_value=1)
+            self.run_tier2_pipeline(backbone=backbone, epochs=epochs)
             return
 
         if action == "6":

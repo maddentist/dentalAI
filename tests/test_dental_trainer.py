@@ -396,5 +396,124 @@ class TestThresholdsConfigAndDatasetPipeline(unittest.TestCase):
             self.assertEqual(trainer.resolve_init_weights("disease", cfg), str(fdi_best))
 
 
+class TestTier2ToothCropClassifierPipeline(unittest.TestCase):
+    """Tests Tier 2 tooth-crop padding, CLAHE, multi-label grouping, metrics, and ONNX export."""
+
+    def test_compute_tooth_crop_box_pads_and_clamps(self):
+        """Adds +25% horizontal and +30% vertical context margins and clamps to radiograph bounds."""
+        # Box 100x200 at (500, 300) inside 2000x1000 image -> pad_x=25, pad_y=60
+        cx1, cy1, cx2, cy2 = dt.compute_tooth_crop_box(500, 300, 600, 500, 2000, 1000)
+        self.assertEqual((cx1, cy1, cx2, cy2), (475, 240, 625, 560))
+
+        # Near top-left corner clamps cleanly to 0 without negative coordinates.
+        cx1, cy1, cx2, cy2 = dt.compute_tooth_crop_box(5, 5, 45, 55, 100, 100)
+        self.assertEqual((cx1, cy1), (0, 0))
+        self.assertLessEqual(cx2, 100)
+        self.assertLessEqual(cy2, 100)
+
+    def test_group_disease_annotations_merges_multilabel_same_tooth(self):
+        """Co-occurring pathologies on the same tooth merge into one multi-hot [0/1 x 4] record."""
+        anns = [
+            # Tooth 46 (q=3, e=5) has BOTH Deep Caries (3) and Periapical Lesion (2)
+            {"category_id_1": 3, "category_id_2": 5, "category_id_3": 3, "bbox": [100, 200, 80, 140]},
+            {"category_id_1": 3, "category_id_2": 5, "category_id_3": 2, "bbox": [102, 205, 78, 145]},
+            # Separate tooth 38 (q=2, e=7) has Impacted (0)
+            {"category_id_1": 2, "category_id_2": 7, "category_id_3": 0, "bbox": [700, 220, 90, 120]},
+        ]
+        groups = dt.group_disease_annotations_by_tooth(anns, img_w=1000, img_h=600)
+        self.assertEqual(len(groups), 2)
+        self.assertEqual(groups[0]["labels"], [0, 0, 1, 1])
+        self.assertEqual(groups[1]["labels"], [1, 0, 0, 0])
+
+    def test_extract_square_clahe_tooth_crop_preserves_shape_and_enhances_contrast(self):
+        """Extracts a 224x224 RGB CLAHE-enhanced square crop with grayscale-equal channels."""
+        # Create a low-contrast synthetic panoramic radiograph with a dark lesion patch inside a bright tooth.
+        import numpy as np
+        arr = np.full((300, 600), 110, dtype=np.uint8)
+        arr[80:200, 250:320] = 145
+        arr[120:150, 270:295] = 95
+        pil_img = Image.fromarray(arr, mode="L").convert("RGB")
+
+        crop = dt.extract_square_clahe_tooth_crop(pil_img, (250, 80, 320, 200), target_size=224)
+        self.assertEqual(crop.size, (224, 224))
+        self.assertEqual(crop.mode, "RGB")
+        crop_np = np.asarray(crop)
+        # All 3 channels must remain identical grayscale luminance after CLAHE.
+        self.assertTrue(np.array_equal(crop_np[:, :, 0], crop_np[:, :, 1]))
+        self.assertTrue(np.array_equal(crop_np[:, :, 1], crop_np[:, :, 2]))
+        # CLAHE should expand dynamic range beyond the original [95..145] span.
+        self.assertGreater(int(crop_np.max()) - int(crop_np.min()), 50)
+
+    def test_multilabel_weights_and_eval_metrics(self):
+        """Verifies imbalance weights boost rare classes and exact AP/F1 threshold metrics match."""
+        labels = [
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [1, 0, 0, 0],
+            [0, 1, 0, 0],
+            [0, 0, 1, 1],
+        ]
+        pos_w, sample_w = dt.compute_multilabel_class_weights(labels)
+        self.assertEqual(len(pos_w), 4)
+        self.assertEqual(len(sample_w), len(labels))
+        # Sound samples keep weight 1.0 while diseased samples receive > 1.0 oversampling weight.
+        self.assertEqual(sample_w[0], 1.0)
+        self.assertGreater(sample_w[6], 1.0)
+
+        # Perfect predictions yield AP=1.0 and Best F1=1.0 across all 4 classes.
+        probs = [
+            [0.05, 0.05, 0.05, 0.05],
+            [0.05, 0.05, 0.05, 0.05],
+            [0.05, 0.05, 0.05, 0.05],
+            [0.05, 0.05, 0.05, 0.05],
+            [0.95, 0.05, 0.05, 0.05],
+            [0.05, 0.95, 0.05, 0.05],
+            [0.05, 0.05, 0.95, 0.95],
+        ]
+        report = dt.compute_multilabel_eval_metrics(labels, probs, dt.DISEASE_CLASSES)
+        self.assertEqual(report["mode"], "tooth_crop")
+        self.assertAlmostEqual(report["box"]["mAP50"], 1.0, places=4)
+        self.assertIn("trained_at_utc", report)
+        self.assertAlmostEqual(report["optimal_conf_thresholds"]["_macro"]["mean_best_f1"], 1.0, places=4)
+
+    def test_resolve_fdi_inference_model_falls_back_to_exported_onnx(self):
+        """Reuses exports/teeth_fdi_seg.onnx when best.pt is absent (e.g., fresh Kaggle session)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            trainer = dt.DentalDualTrainer(
+                raw_dir=tmp_path / "raw",
+                datasets_root=tmp_path / "datasets",
+                exports_dir=tmp_path / "exports",
+                runs_dir=tmp_path / "runs",
+            )
+            self.assertIsNone(trainer.resolve_fdi_inference_model())
+
+            onnx_path = tmp_path / "exports/teeth_fdi_seg.onnx"
+            onnx_path.write_bytes(b"fake_onnx")
+            self.assertEqual(trainer.resolve_fdi_inference_model(), onnx_path)
+
+    def test_export_disease_crop_onnx_produces_valid_static_opset12_model(self):
+        """Exports an untrained efficientnet_b0 crop classifier to ONNX and verifies [1, 4] output."""
+        import onnx
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            trainer = dt.DentalDualTrainer(
+                raw_dir=tmp_path / "raw",
+                datasets_root=tmp_path / "datasets",
+                exports_dir=tmp_path / "exports",
+                runs_dir=tmp_path / "runs",
+            )
+            model = dt.build_tooth_crop_model("efficientnet_b0", num_classes=4, pretrained=False)
+            exported = trainer.export_disease_crop_onnx(model, crop_size=224)
+            self.assertTrue(exported.exists())
+
+            onnx_model = onnx.load(str(exported))
+            onnx.checker.check_model(onnx_model)
+            out_dims = [d.dim_value for d in onnx_model.graph.output[0].type.tensor_type.shape.dim]
+            self.assertEqual(out_dims, [1, 4])
+
+
 if __name__ == "__main__":
     unittest.main()
