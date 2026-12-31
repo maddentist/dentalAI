@@ -50,6 +50,7 @@ Usage:
       working directories to stay within Kaggle's ~20 GB `/kaggle/working` quota.
 """
 
+import base64
 import json
 import logging
 import math
@@ -57,6 +58,9 @@ import os
 import random
 import shutil
 import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
 import zipfile
 from collections import Counter
 from datetime import datetime, timezone
@@ -155,6 +159,531 @@ IMAGENET_STD = (0.229, 0.224, 0.225)
 # Canonical export filenames for the Tier 2 per-tooth pathology classifier.
 DISEASE_CROP_ONNX_NAME = "disease_crop_cls.onnx"
 DISEASE_CROP_REPORT_NAME = "disease_crop_eval_report.json"
+
+# ---------------------------------------------------------------------------
+# End-of-Run Export Verification & GitHub Actions Release Dispatch Defaults
+# ---------------------------------------------------------------------------
+
+# Companion WinUI / WebAssembly GitHub repository that hosts the automated release workflow.
+DEFAULT_UI_GITHUB_REPO = "maddentist/com.maddentist.dentalAI.WebUI"
+
+# GitHub Actions workflow filename in `DEFAULT_UI_GITHUB_REPO` triggered after new model exports.
+DEFAULT_WINUI_RELEASE_WORKFLOW = "release-winui.yml"
+
+# Kaggle account and notebook slug queried to detect the currently published model version `N`
+# so GitHub Actions can wait cleanly for version `N + 1` to finish committing.
+DEFAULT_KAGGLE_USERNAME = "mathieuderbanne"
+DEFAULT_KAGGLE_KERNEL_SLUG = "dentalai"
+
+# Canonical ONNX models + evaluation reports checked before triggering a CI release.
+# `teeth_fdi_seg.onnx` is always mandatory; at least one pathology model (`disease_crop_cls.onnx`
+# or `disease_seg.onnx`) must also be present (matching `DentalInferenceService.cs`).
+REQUIRED_EXPORT_MODELS = ("teeth_fdi_seg.onnx",)
+PATHOLOGY_EXPORT_MODELS = (DISEASE_CROP_ONNX_NAME, "disease_seg.onnx")
+EXPORT_EVAL_REPORTS = (
+    "fdi_eval_report.json",
+    "disease_eval_report.json",
+    DISEASE_CROP_REPORT_NAME,
+)
+
+
+def _resolve_secret(secret_name: str, explicit_value: str | None = None) -> str | None:
+    """
+    Resolves a secret value across explicit arguments, environment variables, and Kaggle Secrets.
+
+    Lookup priority:
+        1. `explicit_value` argument if non-empty.
+        2. Process environment variable `os.environ[secret_name]`.
+        3. Kaggle `UserSecretsClient().get_secret(secret_name)` when running inside Kaggle.
+
+    Args:
+        secret_name: Name of the environment variable or Kaggle Secret (e.g. `GITHUB_TOKEN`).
+        explicit_value: Optional caller-supplied value that takes precedence over lookups.
+
+    Returns:
+        Trimmed secret string if found, or `None` if unavailable in all sources.
+    """
+    # 1. Explicit caller argument wins so tests and custom scripts can inject credentials cleanly.
+    if explicit_value and str(explicit_value).strip():
+        return str(explicit_value).strip()
+
+    # 2. Standard environment variable (works locally, in CI, and in custom notebooks).
+    env_value = os.environ.get(secret_name)
+    if env_value and env_value.strip():
+        return env_value.strip()
+
+    # 3. Kaggle UserSecretsClient fallback (silently skipped outside Kaggle or if secret is absent).
+    try:
+        from kaggle_secrets import UserSecretsClient  # type: ignore[import-not-found]
+
+        kaggle_value = UserSecretsClient().get_secret(secret_name)
+        if kaggle_value and str(kaggle_value).strip():
+            return str(kaggle_value).strip()
+    except Exception:
+        pass
+
+    return None
+
+
+def verify_exported_artifacts(
+    exports_dir: Path | str,
+    require_crop_model: bool = False,
+    check_onnx_graph: bool = True,
+) -> dict[str, Any]:
+    """
+    Verifies all exported DentalAI ONNX models and evaluation JSON reports before saving or
+    triggering a downstream WinUI GitHub Actions release.
+
+    Checks performed:
+        1. Ensures `exports_dir` exists.
+        2. Verifies `teeth_fdi_seg.onnx` is present and non-empty, AND that at least one pathology
+           model (`disease_crop_cls.onnx` or `disease_seg.onnx`) is present and non-empty. When
+           `require_crop_model=True`, `disease_crop_cls.onnx` specifically is mandatory (while
+           `disease_seg.onnx` remains optional).
+        3. Optionally validates each present ONNX model graph with `onnx.checker.check_model`
+           whenever `onnx` is installed.
+        4. Parses every present evaluation JSON report (`fdi_eval_report.json`,
+           `disease_eval_report.json`, `disease_crop_eval_report.json`) and extracts its `mAP50`.
+
+    Args:
+        exports_dir: Directory containing exported `.onnx` models and `*_eval_report.json` files
+            (e.g. `/kaggle/working/exports` on Kaggle or `./exports` locally).
+        require_crop_model: When `True`, requires `disease_crop_cls.onnx` specifically instead of
+            accepting `disease_seg.onnx` alone as the pathology model.
+        check_onnx_graph: When `True` and the `onnx` package is importable, runs structural ONNX
+            graph validation on every present `.onnx` file.
+
+    Returns:
+        Structured dictionary containing:
+            - `ok` (`bool`): `True` only when zero errors were detected.
+            - `exports_dir` (`str`): Normalized path checked.
+            - `models` (`dict`): Per-model presence, requirement flag, file size (MB), and ONNX status.
+            - `reports` (`dict`): Per-report presence, JSON validity, and parsed `mAP50`.
+            - `errors` (`list[str]`): Blocking validation failures.
+            - `warnings` (`list[str]`): Non-blocking advisories (e.g. optional crop model absent).
+    """
+    exports_path = Path(exports_dir)
+    errors: list[str] = []
+    warnings: list[str] = []
+    models_info: dict[str, dict[str, Any]] = {}
+    reports_info: dict[str, dict[str, Any]] = {}
+
+    if not exports_path.exists():
+        errors.append(f"Exports directory does not exist: {exports_path}")
+        return {
+            "ok": False,
+            "exports_dir": str(exports_path),
+            "models": models_info,
+            "reports": reports_info,
+            "errors": errors,
+            "warnings": warnings,
+        }
+
+    # Import `onnx` lazily so environments without the `onnx` package still run file/size checks.
+    onnx_mod = None
+    if check_onnx_graph:
+        try:
+            import onnx as _onnx  # type: ignore[import-not-found]
+
+            onnx_mod = _onnx
+        except Exception:
+            warnings.append("`onnx` package not installed; skipped ONNX graph integrity check.")
+
+    required_names = list(REQUIRED_EXPORT_MODELS)
+    if require_crop_model:
+        required_names.append(DISEASE_CROP_ONNX_NAME)
+    all_model_names = list(REQUIRED_EXPORT_MODELS) + list(PATHOLOGY_EXPORT_MODELS)
+
+    # Step 1: Verify every known ONNX model file (`teeth_fdi_seg.onnx` + pathology models).
+    log.info(f"[verify] Checking exported artifacts in {exports_path} ...")
+    for name in all_model_names:
+        is_required = name in required_names
+        model_path = exports_path / name
+        if not model_path.exists():
+            models_info[name] = {
+                "present": False,
+                "required": is_required,
+                "size_mb": 0.0,
+                "onnx_valid": None,
+            }
+            if is_required:
+                errors.append(f"Missing required ONNX model: {name}")
+            else:
+                warnings.append(f"Optional ONNX model not present: {name}")
+            continue
+
+        size_bytes = model_path.stat().st_size
+        size_mb = round(size_bytes / (1024.0 * 1024.0), 2)
+        onnx_valid: bool | None = None
+
+        if size_bytes <= 0:
+            errors.append(f"ONNX model is empty (0 bytes): {name}")
+            onnx_valid = False
+        elif onnx_mod is not None:
+            try:
+                # Pass file path directly (supported in onnx >= 1.12); fall back to ModelProto load.
+                try:
+                    onnx_mod.checker.check_model(str(model_path))
+                except TypeError:
+                    onnx_mod.checker.check_model(onnx_mod.load(str(model_path)))
+                onnx_valid = True
+            except Exception as exc:
+                onnx_valid = False
+                errors.append(f"ONNX validation failed for {name}: {exc}")
+
+        models_info[name] = {
+            "present": True,
+            "required": is_required,
+            "size_mb": size_mb,
+            "onnx_valid": onnx_valid,
+        }
+        status_label = "OK" if onnx_valid is not False else "INVALID"
+        log.info(f"[verify]   Model  {name:<26} {size_mb:>7.2f} MB  [{status_label}]")
+
+    # Ensure at least one valid pathology model (disease_crop_cls.onnx OR disease_seg.onnx) is present.
+    has_any_pathology_model = any(
+        models_info.get(pname, {}).get("present", False) for pname in PATHOLOGY_EXPORT_MODELS
+    )
+    if not has_any_pathology_model and not require_crop_model:
+        errors.append(
+            "Missing pathology ONNX model: expected at least one of "
+            + ", ".join(PATHOLOGY_EXPORT_MODELS)
+        )
+
+    # Step 2: Verify every evaluation JSON report that is present in exports_dir.
+    for report_name in EXPORT_EVAL_REPORTS:
+        report_path = exports_path / report_name
+        if not report_path.exists():
+            reports_info[report_name] = {
+                "present": False,
+                "valid_json": False,
+                "mAP50": None,
+            }
+            warnings.append(f"Evaluation report not present: {report_name}")
+            continue
+
+        try:
+            payload = json.loads(report_path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("Expected top-level JSON object")
+
+            # Extract headline mAP50 regardless of whether the report is YOLO or crop classifier.
+            map50 = None
+            box_metrics = payload.get("box")
+            if isinstance(box_metrics, dict) and "mAP50" in box_metrics:
+                map50 = float(box_metrics["mAP50"])
+            elif "mAP50" in payload:
+                map50 = float(payload["mAP50"])
+
+            reports_info[report_name] = {
+                "present": True,
+                "valid_json": True,
+                "mAP50": map50,
+            }
+            metric_str = f"mAP50={map50:.4f}" if map50 is not None else "parsed OK"
+            log.info(f"[verify]   Report {report_name:<26} {metric_str}")
+        except Exception as exc:
+            reports_info[report_name] = {
+                "present": True,
+                "valid_json": False,
+                "mAP50": None,
+            }
+            errors.append(f"Corrupt evaluation JSON report {report_name}: {exc}")
+
+    # Step 3: Emit clear summary status.
+    ok = len(errors) == 0
+    for warn in warnings:
+        log.warning(f"[verify]   WARN: {warn}")
+    for err in errors:
+        log.error(f"[verify]   FAIL: {err}")
+
+    log.info(
+        f"[verify] Verification {'PASSED' if ok else 'FAILED'} "
+        f"({len(errors)} error(s), {len(warnings)} warning(s))."
+    )
+    return {
+        "ok": ok,
+        "exports_dir": str(exports_path),
+        "models": models_info,
+        "reports": reports_info,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def _build_kaggle_auth_header(
+    kaggle_json: str | None = None,
+    kaggle_api_token: str | None = None,
+) -> str | None:
+    """
+    Constructs an HTTP `Authorization` header for Kaggle's REST API from available secrets or
+    local `~/.kaggle/kaggle.json`.
+
+    Supports both modern Kaggle API tokens (`KGAT_...` via `Bearer`) and legacy `username` + `key`
+    JSON pairs (via `Basic`).
+
+    Args:
+        kaggle_json: Optional raw JSON string or `KGAT_...` token.
+        kaggle_api_token: Optional `KGAT_...` Bearer token.
+
+    Returns:
+        Formatted `Authorization` header string (`Bearer ...` or `Basic ...`), or `None` if no
+        Kaggle credentials are configured.
+    """
+    # 1. Explicit/secret/env Bearer token (`KAGGLE_API_TOKEN`).
+    token = _resolve_secret("KAGGLE_API_TOKEN", kaggle_api_token)
+    if token:
+        return f"Bearer {token}"
+
+    # 2. Explicit/secret/env `KAGGLE_JSON` (either a raw `KGAT_...` token or JSON object).
+    raw_json = _resolve_secret("KAGGLE_JSON", kaggle_json)
+    if raw_json:
+        if raw_json.startswith("KGAT_"):
+            return f"Bearer {raw_json}"
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                if parsed.get("token"):
+                    return f"Bearer {str(parsed['token']).strip()}"
+                if parsed.get("username") and parsed.get("key"):
+                    creds = f"{parsed['username']}:{parsed['key']}".encode("utf-8")
+                    return "Basic " + base64.b64encode(creds).decode("ascii")
+        except Exception:
+            pass
+
+    # 3. Legacy `KAGGLE_USERNAME` + `KAGGLE_KEY` secret/env pair.
+    username = _resolve_secret("KAGGLE_USERNAME")
+    api_key = _resolve_secret("KAGGLE_KEY")
+    if username and api_key:
+        creds = f"{username}:{api_key}".encode("utf-8")
+        return "Basic " + base64.b64encode(creds).decode("ascii")
+
+    # 4. Local developer `~/.kaggle/kaggle.json` fallback.
+    local_kaggle = Path.home() / ".kaggle" / "kaggle.json"
+    if local_kaggle.exists():
+        try:
+            parsed = json.loads(local_kaggle.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict) and parsed.get("username") and parsed.get("key"):
+                creds = f"{parsed['username']}:{parsed['key']}".encode("utf-8")
+                return "Basic " + base64.b64encode(creds).decode("ascii")
+        except Exception:
+            pass
+
+    return None
+
+
+def get_published_kaggle_kernel_version(
+    username: str = DEFAULT_KAGGLE_USERNAME,
+    kernel_slug: str = DEFAULT_KAGGLE_KERNEL_SLUG,
+    kaggle_json: str | None = None,
+    kaggle_api_token: str | None = None,
+    timeout_sec: int = 15,
+) -> int | None:
+    """
+    Queries Kaggle's REST API for the currently published `currentVersionNumber` of the training
+    notebook so GitHub Actions can poll cleanly for version `N + 1` after the run saves.
+
+    Gracefully returns `None` if no Kaggle API credentials are stored in Kaggle Secrets / env
+    (in which case `finalize_and_trigger_release` falls back to a timed grace delay).
+
+    Args:
+        username: Kaggle account username owning the notebook (default: `mathieuderbanne`).
+        kernel_slug: Kaggle notebook slug (default: `dentalai`).
+        kaggle_json: Optional raw `KAGGLE_JSON` secret value.
+        kaggle_api_token: Optional `KAGGLE_API_TOKEN` secret value.
+        timeout_sec: HTTP request timeout in seconds.
+
+    Returns:
+        Positive integer version number `N` currently published on Kaggle, or `None` if unavailable.
+    """
+    auth_header = _build_kaggle_auth_header(
+        kaggle_json=kaggle_json,
+        kaggle_api_token=kaggle_api_token,
+    )
+    if not auth_header:
+        return None
+
+    query = urllib.parse.urlencode({"userName": username, "kernelSlug": kernel_slug})
+    url = f"https://www.kaggle.com/api/v1/kernels/pull?{query}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": auth_header,
+            "Accept": "application/json",
+            "User-Agent": "DentalAI-Kaggle-Trainer",
+        },
+        method="GET",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        # Kaggle returns version metadata under `metadata.currentVersionNumber` (or top-level).
+        meta = data.get("metadata") if isinstance(data, dict) else None
+        raw_ver = None
+        if isinstance(meta, dict):
+            raw_ver = meta.get("currentVersionNumber")
+        if raw_ver is None and isinstance(data, dict):
+            raw_ver = data.get("currentVersionNumber")
+        ver = int(raw_ver) if raw_ver is not None else 0
+        return ver if ver > 0 else None
+    except Exception as exc:
+        log.warning(f"[release] Could not query current Kaggle kernel version ({exc}); will use delay fallback.")
+        return None
+
+
+def trigger_winui_release_workflow(
+    github_token: str | None = None,
+    repo: str = DEFAULT_UI_GITHUB_REPO,
+    workflow_file: str = DEFAULT_WINUI_RELEASE_WORKFLOW,
+    ref: str = "master",
+    expected_min_kaggle_version: int = 0,
+    wait_for_kaggle_minutes: int = 10,
+    initial_delay_seconds: int = 0,
+    timeout_sec: int = 20,
+) -> dict[str, Any]:
+    """
+    Dispatches the WinUI GitHub Actions release workflow (`release-winui.yml`) via GitHub's
+    `workflow_dispatch` REST API so a freshly trained Kaggle model automatically produces a new
+    signed/versioned `win-x64` + `win-arm64` GitHub Release.
+
+    Token permissions required on `repo` (`maddentist/com.maddentist.dentalAI.WebUI`):
+        - Fine-grained PAT: **Actions: Read and write**
+        - Classic PAT: `repo` + `workflow`
+
+    Args:
+        github_token: Optional explicit GitHub token; auto-resolved from `GITHUB_TOKEN` env var
+            or Kaggle Secret when omitted.
+        repo: Target GitHub repository in `owner/repo` format.
+        workflow_file: Workflow filename inside `.github/workflows/`.
+        ref: Git branch or tag to run the workflow on (default: `master`).
+        expected_min_kaggle_version: Minimum Kaggle notebook version number for CI to wait for
+            before syncing (`0` = sync immediately after `initial_delay_seconds`).
+        wait_for_kaggle_minutes: Maximum minutes CI will poll Kaggle for `expected_min_kaggle_version`.
+        initial_delay_seconds: Optional grace wait in seconds before CI pulls Kaggle outputs
+            (useful when Kaggle credentials are not in Kaggle Secrets).
+        timeout_sec: HTTP timeout in seconds for the GitHub API call.
+
+    Returns:
+        Dictionary with keys `dispatched` (`bool`), `status_code` (`int | None`),
+        `workflow_url` (`str`), `expected_min_kaggle_version` (`int`),
+        `wait_for_kaggle_minutes` (`int`), `initial_delay_seconds` (`int`), and `error` (`str | None`).
+    """
+    workflow_url = f"https://github.com/{repo}/actions/workflows/{workflow_file}"
+    min_ver = max(0, int(expected_min_kaggle_version))
+    wait_mins = max(0, int(wait_for_kaggle_minutes))
+    delay_sec = max(0, int(initial_delay_seconds))
+
+    token = _resolve_secret("GITHUB_TOKEN", github_token)
+    if not token:
+        msg = (
+            "GITHUB_TOKEN not found in arguments, environment variables, or Kaggle Secrets. "
+            "Add a GitHub PAT with 'Actions: Read and write' on "
+            f"'{repo}' as a Kaggle Secret named GITHUB_TOKEN."
+        )
+        log.error(f"[release] {msg}")
+        return {
+            "dispatched": False,
+            "status_code": None,
+            "workflow_url": workflow_url,
+            "expected_min_kaggle_version": min_ver,
+            "wait_for_kaggle_minutes": wait_mins,
+            "initial_delay_seconds": delay_sec,
+            "error": msg,
+        }
+
+    # Build the GitHub REST `workflow_dispatch` request (all workflow_dispatch inputs are strings).
+    api_url = f"https://api.github.com/repos/{repo}/actions/workflows/{workflow_file}/dispatches"
+    payload = {
+        "ref": ref,
+        "inputs": {
+            "expected_min_kaggle_version": str(min_ver),
+            "wait_for_kaggle_minutes": str(wait_mins),
+            "initial_delay_seconds": str(delay_sec),
+        },
+    }
+    body_bytes = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        api_url,
+        data=body_bytes,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "DentalAI-Kaggle-Trainer",
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            status_code = int(getattr(resp, "status", 204))
+        dispatched = status_code in (200, 201, 202, 204)
+        if dispatched:
+            log.info(
+                f"[release] Dispatched '{workflow_file}' on {repo}@{ref} (HTTP {status_code}). "
+                f"Track progress: {workflow_url}"
+            )
+            return {
+                "dispatched": True,
+                "status_code": status_code,
+                "workflow_url": workflow_url,
+                "expected_min_kaggle_version": min_ver,
+                "wait_for_kaggle_minutes": wait_mins,
+                "initial_delay_seconds": delay_sec,
+                "error": None,
+            }
+        err_msg = f"Unexpected HTTP status {status_code} from GitHub workflow_dispatch."
+        log.error(f"[release] {err_msg}")
+        return {
+            "dispatched": False,
+            "status_code": status_code,
+            "workflow_url": workflow_url,
+            "expected_min_kaggle_version": min_ver,
+            "wait_for_kaggle_minutes": wait_mins,
+            "initial_delay_seconds": delay_sec,
+            "error": err_msg,
+        }
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+        hint = ""
+        if exc.code in (401, 403):
+            hint = (
+                " Ensure GITHUB_TOKEN has 'Actions: Read and write' on "
+                f"'{repo}' (fine-grained PAT) or 'repo' + 'workflow' scopes (classic PAT)."
+            )
+        elif exc.code == 404:
+            hint = (
+                f" Verify '{workflow_file}' exists on '{repo}@{ref}' and GITHUB_TOKEN has access."
+            )
+        err_msg = f"GitHub API HTTP {exc.code}: {detail or exc.reason}.{hint}"
+        log.error(f"[release] {err_msg}")
+        return {
+            "dispatched": False,
+            "status_code": int(exc.code),
+            "workflow_url": workflow_url,
+            "expected_min_kaggle_version": min_ver,
+            "wait_for_kaggle_minutes": wait_mins,
+            "initial_delay_seconds": delay_sec,
+            "error": err_msg,
+        }
+    except Exception as exc:
+        err_msg = f"Failed to reach GitHub Actions API: {exc}"
+        log.error(f"[release] {err_msg}")
+        return {
+            "dispatched": False,
+            "status_code": None,
+            "workflow_url": workflow_url,
+            "expected_min_kaggle_version": min_ver,
+            "wait_for_kaggle_minutes": wait_mins,
+            "initial_delay_seconds": delay_sec,
+            "error": err_msg,
+        }
 
 
 def map_disease_class(ann: dict) -> int | None:
@@ -4172,13 +4701,152 @@ class DentalDualTrainer:
         return summary
 
     # -----------------------------------------------------------------------
+    # End-of-Run Export Verification & Automated WinUI GitHub Release Trigger
+    # -----------------------------------------------------------------------
+    def finalize_and_trigger_release(
+        self,
+        require_crop_model: bool = False,
+        check_onnx_graph: bool = True,
+        trigger_github_release: bool = True,
+        expected_min_kaggle_version: int | None = None,
+        wait_for_kaggle_minutes: int = 10,
+        initial_delay_seconds: int | None = None,
+        github_token: str | None = None,
+        repo: str = DEFAULT_UI_GITHUB_REPO,
+        workflow_file: str = DEFAULT_WINUI_RELEASE_WORKFLOW,
+        ref: str = "master",
+        kaggle_username: str = DEFAULT_KAGGLE_USERNAME,
+        kaggle_kernel_slug: str = DEFAULT_KAGGLE_KERNEL_SLUG,
+    ) -> dict[str, Any]:
+        """
+        Finalizes a training run by verifying every exported ONNX model and evaluation report in
+        `self.exports_dir` and optionally dispatching the companion WinUI GitHub Actions release
+        workflow so a new installer is built automatically whenever the AI model changes.
+
+        Important note on Kaggle saving:
+            Kaggle does not expose a Python API inside a notebook cell to click the browser's
+            "Quick Save" button on itself. To prevent GitHub Actions from downloading stale
+            models before Kaggle finishes committing `/kaggle/working/exports/`:
+            - **Recommended (`Save Version -> Save & Run All`)**: Kaggle commits outputs
+              automatically as soon as this final cell completes.
+            - **Interactive session**: Click **Save Version -> Quick Save** immediately after
+              this cell finishes.
+            In both cases, when `KAGGLE_JSON` (or `KAGGLE_API_TOKEN`) is available, this method
+            reads the currently published Kaggle kernel version `N` and tells GitHub Actions to
+            poll until version `N + 1` is published (up to `wait_for_kaggle_minutes`). If Kaggle
+            credentials are not set inside the notebook, it falls back to a 90-second grace delay.
+
+        Args:
+            require_crop_model: Require `disease_crop_cls.onnx` in addition to `teeth_fdi_seg.onnx`
+                and `disease_seg.onnx`.
+            check_onnx_graph: Run `onnx.checker.check_model` on every present `.onnx` file.
+            trigger_github_release: When `True` and verification passes, trigger GitHub Actions.
+            expected_min_kaggle_version: Optional explicit minimum Kaggle version for CI to wait
+                for. When `None`, auto-detected as `current_published_version + 1` if possible.
+            wait_for_kaggle_minutes: Maximum minutes CI will wait for the new Kaggle version.
+            initial_delay_seconds: Optional explicit grace delay before CI pulls Kaggle outputs.
+                Defaults to `0` when version polling is active, or `90` when falling back to delay.
+            github_token: Optional GitHub PAT override (auto-resolved from `GITHUB_TOKEN` otherwise).
+            repo: Companion UI GitHub repository (`owner/repo`).
+            workflow_file: GitHub Actions workflow filename (`release-winui.yml`).
+            ref: Target Git branch in `repo` (default: `master`).
+            kaggle_username: Kaggle username for auto-detecting the published notebook version.
+            kaggle_kernel_slug: Kaggle notebook slug for auto-detecting the published version.
+
+        Returns:
+            Dictionary combining `verification` (output of `verify_exported_artifacts`) and
+            `release` (output of `trigger_winui_release_workflow`, or `None` if skipped/aborted).
+        """
+        # Step 1: Validate every exported ONNX artifact and evaluation JSON report.
+        verification = verify_exported_artifacts(
+            self.exports_dir,
+            require_crop_model=require_crop_model,
+            check_onnx_graph=check_onnx_graph,
+        )
+        result: dict[str, Any] = {
+            "ok": verification["ok"],
+            "verification": verification,
+            "release": None,
+        }
+
+        if not verification["ok"]:
+            log.error(
+                "[release] Aborting GitHub Actions release dispatch because export verification failed."
+            )
+            return result
+
+        if not trigger_github_release:
+            log.info("[release] Export verification passed; GitHub Actions dispatch disabled by caller.")
+            return result
+
+        # Step 2: Determine race-free Kaggle synchronization settings for GitHub Actions.
+        running_on_kaggle = Path("/kaggle/working").exists()
+        target_version = 0
+        delay_seconds = 0
+
+        if expected_min_kaggle_version is not None:
+            target_version = max(0, int(expected_min_kaggle_version))
+            delay_seconds = max(0, int(initial_delay_seconds)) if initial_delay_seconds is not None else 0
+        else:
+            published_ver = get_published_kaggle_kernel_version(
+                username=kaggle_username,
+                kernel_slug=kaggle_kernel_slug,
+            )
+            if published_ver is not None:
+                # Wait for the freshly saved version (published + 1) when running on Kaggle.
+                target_version = published_ver + 1 if running_on_kaggle else published_ver
+                delay_seconds = max(0, int(initial_delay_seconds)) if initial_delay_seconds is not None else 0
+                log.info(
+                    f"[release] Current published Kaggle version is v{published_ver}; "
+                    f"CI will wait for v{target_version} (up to {wait_for_kaggle_minutes} min)."
+                )
+            else:
+                target_version = 0
+                # On Kaggle without KAGGLE_JSON secret, give Kaggle ~90s to commit outputs after cell exit.
+                default_delay = 90 if running_on_kaggle else 0
+                delay_seconds = (
+                    max(0, int(initial_delay_seconds))
+                    if initial_delay_seconds is not None
+                    else default_delay
+                )
+                if running_on_kaggle:
+                    log.info(
+                        f"[release] KAGGLE_JSON not set in Kaggle Secrets; CI will wait {delay_seconds}s "
+                        "before downloading exports (add KAGGLE_JSON secret for exact vN+1 polling)."
+                    )
+
+        # Step 3: Trigger the WinUI GitHub Actions release workflow.
+        release_result = trigger_winui_release_workflow(
+            github_token=github_token,
+            repo=repo,
+            workflow_file=workflow_file,
+            ref=ref,
+            expected_min_kaggle_version=target_version,
+            wait_for_kaggle_minutes=wait_for_kaggle_minutes if target_version > 0 else 0,
+            initial_delay_seconds=delay_seconds,
+        )
+        result["release"] = release_result
+        result["ok"] = bool(verification["ok"] and release_result["dispatched"])
+
+        # Step 4: Print clear next-step instructions for Kaggle users.
+        if release_result["dispatched"] and running_on_kaggle:
+            log.info(
+                "[release] Kaggle note: If you ran via 'Save Version -> Save & Run All', Kaggle "
+                "will commit /kaggle/working/exports automatically when this cell exits. "
+                "If you are in an interactive editor session, click 'Save Version -> Quick Save' "
+                "now so GitHub Actions downloads your newly trained models."
+            )
+
+        return result
+
+    # -----------------------------------------------------------------------
     # Interactive CLI Menu (for Local Execution)
     # -----------------------------------------------------------------------
     def run_cli(self):
         """
         Runs an interactive terminal menu allowing developers to download DENTEX, convert datasets,
         train models, generate FDI pseudo-labels, evaluate per-class thresholds, run the full
-        Tier 1 pipeline, or export ONNX checkpoints on demand.
+        Tier 1 pipeline, export ONNX checkpoints, or verify exports & trigger a WinUI release.
         """
         device, workers = self.detect_device()
 
@@ -4193,10 +4861,20 @@ class DentalDualTrainer:
         print("8. Evaluate ONLY (per-class AP50 & optimal F1 confidence thresholds)")
         print("9. Tier 2 Tooth-Crop Pathology Classifier + CLAHE (224px, symmetric)")
         print("10. Tier 2.5 Tooth-Crop Classifier (260px + Directional Apical Pad + ASL + Pseudo-Labels)")
-        action = input("Select action [1-10, default=4]: ").strip() or "4"
+        print("11. Verify Exports & Trigger WinUI GitHub Release (workflow_dispatch)")
+        action = input("Select action [1-11, default=4]: ").strip() or "4"
 
         if action == "1":
             self.download_data()
+            return
+
+        if action == "11":
+            req_crop = input("Require Tier 2/2.5 disease_crop_cls.onnx? [y/N]: ").strip().lower() == "y"
+            do_trigger = input("Trigger WinUI GitHub Actions release after verification? [Y/n]: ").strip().lower() != "n"
+            self.finalize_and_trigger_release(
+                require_crop_model=req_crop,
+                trigger_github_release=do_trigger,
+            )
             return
 
         if action == "9":

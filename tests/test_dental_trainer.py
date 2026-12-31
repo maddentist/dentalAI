@@ -676,5 +676,208 @@ class TestTier2ToothCropClassifierPipeline(unittest.TestCase):
             np.testing.assert_allclose(ort_cams, pt_cams.numpy(), atol=1e-4)
 
 
+class TestExportVerificationAndReleaseTrigger(unittest.TestCase):
+    """Unit tests for end-of-run export verification and WinUI GitHub Actions dispatch."""
+
+    def test_verify_exported_artifacts_valid_and_missing_cases(self):
+        """Passes when required models & JSON reports are valid; fails on missing or corrupt files."""
+        with tempfile.TemporaryDirectory() as tmp:
+            exports = Path(tmp)
+            # Write non-empty placeholder ONNX files (graph check disabled so we test file/JSON logic fast).
+            (exports / "teeth_fdi_seg.onnx").write_bytes(b"fake-onnx-fdi-bytes")
+            (exports / "disease_seg.onnx").write_bytes(b"fake-onnx-disease-bytes")
+            (exports / "fdi_eval_report.json").write_text(
+                json.dumps({"box": {"mAP50": 0.982}}), encoding="utf-8"
+            )
+            (exports / "disease_eval_report.json").write_text(
+                json.dumps({"box": {"mAP50": 0.677}}), encoding="utf-8"
+            )
+
+            # 1. Required models present, optional crop model absent -> PASS with warning.
+            res = dt.verify_exported_artifacts(exports, require_crop_model=False, check_onnx_graph=False)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["errors"], [])
+            self.assertAlmostEqual(res["reports"]["fdi_eval_report.json"]["mAP50"], 0.982, places=3)
+            self.assertFalse(res["models"][dt.DISEASE_CROP_ONNX_NAME]["present"])
+
+            # 2. Requiring the crop model when absent -> FAIL.
+            res_req_crop = dt.verify_exported_artifacts(exports, require_crop_model=True, check_onnx_graph=False)
+            self.assertFalse(res_req_crop["ok"])
+            self.assertTrue(any(dt.DISEASE_CROP_ONNX_NAME in e for e in res_req_crop["errors"]))
+
+            # 3. Corrupt evaluation JSON -> FAIL.
+            (exports / "disease_eval_report.json").write_text("{not-valid-json", encoding="utf-8")
+            res_bad_json = dt.verify_exported_artifacts(exports, require_crop_model=False, check_onnx_graph=False)
+            self.assertFalse(res_bad_json["ok"])
+            self.assertTrue(any("disease_eval_report.json" in e for e in res_bad_json["errors"]))
+
+            # 4. Missing required FDI model -> FAIL.
+            (exports / "disease_eval_report.json").write_text(json.dumps({"mAP50": 0.67}), encoding="utf-8")
+            (exports / "teeth_fdi_seg.onnx").unlink()
+            res_missing = dt.verify_exported_artifacts(exports, require_crop_model=False, check_onnx_graph=False)
+            self.assertFalse(res_missing["ok"])
+            self.assertTrue(any("teeth_fdi_seg.onnx" in e for e in res_missing["errors"]))
+
+            # 5. Tier 2.5 production setup: teeth_fdi_seg.onnx + disease_crop_cls.onnx WITHOUT disease_seg.onnx -> PASS.
+            (exports / "teeth_fdi_seg.onnx").write_bytes(b"fake-onnx-fdi-bytes")
+            (exports / "disease_seg.onnx").unlink()
+            (exports / dt.DISEASE_CROP_ONNX_NAME).write_bytes(b"fake-onnx-crop-bytes")
+            res_crop_only = dt.verify_exported_artifacts(exports, require_crop_model=True, check_onnx_graph=False)
+            self.assertTrue(res_crop_only["ok"])
+            self.assertEqual(res_crop_only["errors"], [])
+
+            # 6. Neither pathology model present -> FAIL even when require_crop_model=False.
+            (exports / dt.DISEASE_CROP_ONNX_NAME).unlink()
+            res_no_pathology = dt.verify_exported_artifacts(exports, require_crop_model=False, check_onnx_graph=False)
+            self.assertFalse(res_no_pathology["ok"])
+            self.assertTrue(any("Missing pathology ONNX model" in e for e in res_no_pathology["errors"]))
+
+    def test_get_published_kaggle_kernel_version_parses_metadata(self):
+        """Parses currentVersionNumber from mocked Kaggle REST response and handles missing auth."""
+        from unittest import mock
+
+        class _FakeResp:
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        fake_payload = json.dumps({"metadata": {"currentVersionNumber": 13}}).encode("utf-8")
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResp(fake_payload)) as mock_open:
+            ver = dt.get_published_kaggle_kernel_version(
+                username="mathieuderbanne",
+                kernel_slug="dentalai",
+                kaggle_api_token="KGAT_test_token",
+            )
+            self.assertEqual(ver, 13)
+            req = mock_open.call_args[0][0]
+            self.assertIn("userName=mathieuderbanne", req.full_url)
+            self.assertIn("kernelSlug=dentalai", req.full_url)
+            self.assertEqual(req.get_header("Authorization"), "Bearer KGAT_test_token")
+
+    def test_trigger_winui_release_workflow_dispatches_and_handles_errors(self):
+        """Sends properly formatted GitHub workflow_dispatch request and handles missing token/HTTP 403."""
+        import io
+        import os
+        import urllib.error
+        from unittest import mock
+
+        class _FakeDispatchResp:
+            status = 204
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        # 1. Successful dispatch (HTTP 204).
+        with mock.patch("urllib.request.urlopen", return_value=_FakeDispatchResp()) as mock_open:
+            res = dt.trigger_winui_release_workflow(
+                github_token="ghp_test_token",
+                repo="maddentist/com.maddentist.dentalAI.WebUI",
+                workflow_file="release-winui.yml",
+                ref="master",
+                expected_min_kaggle_version=14,
+                wait_for_kaggle_minutes=10,
+                initial_delay_seconds=0,
+            )
+            self.assertTrue(res["dispatched"])
+            self.assertEqual(res["status_code"], 204)
+            self.assertIsNone(res["error"])
+
+            req = mock_open.call_args[0][0]
+            self.assertEqual(
+                req.full_url,
+                "https://api.github.com/repos/maddentist/com.maddentist.dentalAI.WebUI/actions/workflows/release-winui.yml/dispatches",
+            )
+            self.assertEqual(req.get_header("Authorization"), "Bearer ghp_test_token")
+            sent_payload = json.loads(req.data.decode("utf-8"))
+            self.assertEqual(sent_payload["ref"], "master")
+            self.assertEqual(sent_payload["inputs"]["expected_min_kaggle_version"], "14")
+            self.assertEqual(sent_payload["inputs"]["wait_for_kaggle_minutes"], "10")
+            self.assertEqual(sent_payload["inputs"]["initial_delay_seconds"], "0")
+
+        # 2. Missing token returns clean error dict without throwing.
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with mock.patch.object(dt, "_resolve_secret", return_value=None):
+                res_no_token = dt.trigger_winui_release_workflow()
+                self.assertFalse(res_no_token["dispatched"])
+                self.assertIsNone(res_no_token["status_code"])
+                self.assertIn("GITHUB_TOKEN", res_no_token["error"])
+
+        # 3. HTTP 403 error returns actionable permission hint.
+        http_403 = urllib.error.HTTPError(
+            url="https://api.github.com/test",
+            code=403,
+            msg="Forbidden",
+            hdrs={},
+            fp=io.BytesIO(b'{"message":"Resource not accessible by personal access token"}'),
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=http_403):
+            res_403 = dt.trigger_winui_release_workflow(github_token="ghp_limited")
+            self.assertFalse(res_403["dispatched"])
+            self.assertEqual(res_403["status_code"], 403)
+            self.assertIn("Actions: Read and write", res_403["error"])
+
+    def test_finalize_and_trigger_release_aborts_on_failed_verification_and_dispatches_on_pass(self):
+        """Never dispatches GitHub Actions when exports fail; dispatches cleanly when valid."""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            exports = tmp_path / "exports"
+            exports.mkdir()
+            trainer = dt.DentalDualTrainer(
+                raw_dir=tmp_path / "raw",
+                datasets_root=tmp_path / "datasets",
+                exports_dir=exports,
+                runs_dir=tmp_path / "runs",
+            )
+
+            # 1. Missing required ONNX files -> aborts without calling trigger_winui_release_workflow.
+            with mock.patch.object(dt, "trigger_winui_release_workflow") as mock_trigger:
+                aborted = trainer.finalize_and_trigger_release(check_onnx_graph=False)
+                self.assertFalse(aborted["ok"])
+                self.assertIsNone(aborted["release"])
+                mock_trigger.assert_not_called()
+
+            # 2. Valid exports -> dispatches with auto-detected published Kaggle version.
+            (exports / "teeth_fdi_seg.onnx").write_bytes(b"valid-fdi-placeholder")
+            (exports / "disease_seg.onnx").write_bytes(b"valid-disease-placeholder")
+            (exports / "fdi_eval_report.json").write_text(json.dumps({"box": {"mAP50": 0.98}}), encoding="utf-8")
+
+            fake_dispatch = {
+                "dispatched": True,
+                "status_code": 204,
+                "workflow_url": "https://github.com/maddentist/com.maddentist.dentalAI.WebUI/actions/workflows/release-winui.yml",
+                "expected_min_kaggle_version": 13,
+                "wait_for_kaggle_minutes": 10,
+                "initial_delay_seconds": 0,
+                "error": None,
+            }
+            with (
+                mock.patch.object(dt, "get_published_kaggle_kernel_version", return_value=13),
+                mock.patch.object(dt, "trigger_winui_release_workflow", return_value=fake_dispatch) as mock_trigger,
+            ):
+                ok_res = trainer.finalize_and_trigger_release(
+                    check_onnx_graph=False,
+                    github_token="ghp_test",
+                )
+                self.assertTrue(ok_res["ok"])
+                self.assertTrue(ok_res["release"]["dispatched"])
+                mock_trigger.assert_called_once()
+                kwargs = mock_trigger.call_args.kwargs
+                self.assertEqual(kwargs["expected_min_kaggle_version"], 13)
+                self.assertEqual(kwargs["initial_delay_seconds"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

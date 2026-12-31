@@ -49,14 +49,30 @@ pip install ultralytics torch torchvision opencv-python pillow numpy scikit-lear
 python dental_trainer.py
 ```
 
-### 2. Kaggle Notebook (`GPU T4 x2`)
+### 2. Kaggle Notebook (`GPU T4 x2`) & Automated WinUI Release Trigger
 
 Because Kaggle's `/kaggle/working` directory has a ~20 GB quota, run raw downloads and intermediate YOLO datasets in `/tmp` while writing final `.onnx` exports and evaluation JSON reports to `/kaggle/working/exports/`:
 
-1. Configure Kaggle Secrets:
+1. Configure Kaggle Secrets (**Add-ons → Secrets**):
    - `HF_TOKEN` — Hugging Face access token for `ibrahimhamamci/DENTEX`
-   - `GITHUB_TOKEN` — GitHub token (if pulling from a private repo) to fetch `dental_trainer.py` directly from `master`
+   - `GITHUB_TOKEN` — GitHub Personal Access Token used both to pull `dental_trainer.py` from `maddentist/dentalAI` (`master`) and to trigger the WinUI release workflow on `maddentist/com.maddentist.dentalAI.WebUI` (**Actions: Read and write** on a fine-grained PAT, or `repo` + `workflow` scopes on a classic PAT)
+   - `KAGGLE_JSON` *(optional, recommended)* — Your `kaggle.json` contents (or `KAGGLE_API_TOKEN`) so the final cell can detect the current published Kaggle version `N` and instruct GitHub Actions to wait cleanly until version `N + 1` is committed before downloading the new ONNX models (otherwise CI falls back to a 90-second grace delay).
 2. Instantiate `DentalDualTrainer(raw_dir="/tmp/data_raw", datasets_root="/tmp/datasets", exports_dir="/kaggle/working/exports")` and invoke the desired pipeline stages.
+3. In the **final notebook cell**, verify all exported ONNX models / JSON reports and automatically dispatch the WinUI GitHub Actions release workflow:
+
+```python
+result = trainer.finalize_and_trigger_release(
+    require_crop_model=True,       # Requires teeth_fdi_seg.onnx + disease_crop_cls.onnx (set False for YOLO-only disease_seg.onnx)
+    trigger_github_release=True,   # Triggers maddentist/com.maddentist.dentalAI.WebUI release-winui.yml
+    wait_for_kaggle_minutes=10,    # CI waits up to 10 min for Kaggle to finish committing v(N+1)
+)
+assert result["ok"], f"Export verification or release dispatch failed: {result}"
+```
+
+> [!NOTE]
+> **Kaggle Saving Behavior (`Save & Run All` vs. `Quick Save`):** Kaggle does not provide a Python API inside a notebook cell to click the browser's **Quick Save** button on itself.
+> - **Recommended (`Save Version → Save & Run All`):** Kaggle commits `/kaggle/working/exports/` automatically the moment the final cell finishes, and the waiting GitHub Actions job downloads the new models and publishes a new WinUI GitHub Release (`win-x64` + `win-arm64`) with the bumped AI model version `xx`.
+> - **Interactive session:** Run the final cell and click **Save Version → Quick Save** right away; GitHub Actions waits for the newly saved version before pulling models.
 
 ### 3. Syncing Trained Models from Kaggle to `dentalAI.UI`
 
