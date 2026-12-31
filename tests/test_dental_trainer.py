@@ -514,6 +514,88 @@ class TestTier2ToothCropClassifierPipeline(unittest.TestCase):
             out_dims = [d.dim_value for d in onnx_model.graph.output[0].type.tensor_type.shape.dim]
             self.assertEqual(out_dims, [1, 4])
 
+    def test_directional_apical_padding_expands_root_side_for_upper_and_lower_jaws(self):
+        """Upper teeth expand +50% upward / +15% downward; lower teeth expand +15% upward / +50% downward."""
+        self.assertTrue(dt.is_upper_fdi_idx(dt.FDI_TO_IDX["16"]))
+        self.assertTrue(dt.is_upper_fdi_idx(dt.FDI_TO_IDX["28"]))
+        self.assertFalse(dt.is_upper_fdi_idx(dt.FDI_TO_IDX["36"]))
+        self.assertFalse(dt.is_upper_fdi_idx(dt.FDI_TO_IDX["41"]))
+        self.assertIsNone(dt.is_upper_fdi_idx(None))
+
+        # Box 100x200 at (500, 300..500) inside 2000x1000 image -> pad_apical=100px, pad_occlusal=30px
+        upper_box = dt.compute_tooth_crop_box(500, 300, 600, 500, 2000, 1000, is_upper=True)
+        self.assertEqual(upper_box, (475, 200, 625, 530))
+
+        lower_box = dt.compute_tooth_crop_box(500, 300, 600, 500, 2000, 1000, is_upper=False)
+        self.assertEqual(lower_box, (475, 270, 625, 600))
+
+    def test_asymmetric_loss_produces_finite_loss_and_focuses_hard_negatives(self):
+        """AsymmetricLossMultiLabel computes finite gradients and down-weights easy negatives."""
+        import torch
+
+        criterion = dt.AsymmetricLossMultiLabel(gamma_neg=4.0, gamma_pos=1.0, clip=0.05)
+        # Easy negative (logit=-4 -> p~0.018 < clip=0.05) should yield ~0 loss vs hard negative (logit=+2).
+        easy_neg_loss = criterion(torch.tensor([[-4.0, -4.0, -4.0, -4.0]]), torch.zeros(1, 4))
+        hard_neg_loss = criterion(torch.tensor([[2.0, 2.0, 2.0, 2.0]]), torch.zeros(1, 4))
+        self.assertLess(float(easy_neg_loss.item()), 1e-4)
+        self.assertGreater(float(hard_neg_loss.item()), 0.5)
+
+        logits = torch.tensor([[1.5, -2.0, 0.3, -0.5]], requires_grad=True)
+        targets = torch.tensor([[1.0, 0.0, 1.0, 0.0]])
+        loss = criterion(logits, targets)
+        loss.backward()
+        self.assertTrue(torch.isfinite(loss).item())
+        self.assertTrue(torch.isfinite(logits.grad).all().item())
+
+    def test_discover_extra_disease_images_strictly_excludes_disease_val_and_test(self):
+        """Never scans quadrant-enumeration-disease, validation_data, test_data, or checkpoints."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "DENTEX"
+            files = [
+                # INCLUDED:
+                root / "training_data/training_data/unlabelled/xrays/train_0.png",
+                root / "training_data/training_data/quadrant/xrays/train_0.png",
+                root / "training_data/training_data/quadrant_enumeration/xrays/train_0.png",
+                # EXCLUDED:
+                root / "training_data/training_data/quadrant-enumeration-disease/xrays/train_0.png",
+                root / "training_data/training_data/unlabelled/xrays/.ipynb_checkpoints/train_0.png",
+                root / "validation_data/validation_data/quadrant_enumeration_disease/xrays/val_0.png",
+                root / "test_data/disease/input/test_0.png",
+            ]
+            for fp in files:
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_bytes(b"fake")
+
+            found = dt.discover_extra_disease_images(root)
+            tags = sorted(tag for tag, _ in found)
+            self.assertEqual(tags, ["enum", "quad", "unlbl"])
+            for _, p in found:
+                self.assertFalse(any("disease" in part.lower() for part in p.parts))
+                self.assertNotIn("validation_data", p.parts)
+                self.assertNotIn("test_data", p.parts)
+
+    def test_classify_pseudo_crop_candidate_enforces_gray_zone_safety(self):
+        """Accepts clean sound & clean abnormal crops while skipping ambiguous gray-zone predictions."""
+        self.assertEqual(
+            dt.classify_pseudo_crop_candidate([0.01, 0.02, 0.01, 0.03]),
+            ("sound", [0, 0, 0, 0]),
+        )
+        # Clean Periapical Lesion (0.83 >= 0.80) with all other classes safely < 0.25 -> accepted!
+        self.assertEqual(
+            dt.classify_pseudo_crop_candidate([0.02, 0.05, 0.83, 0.10]),
+            ("abnormal", [0, 0, 1, 0]),
+        )
+        # Periapical Lesion high (0.88), BUT Caries is ambiguous (0.55 in [0.25, 0.85)) -> skipped!
+        self.assertEqual(
+            dt.classify_pseudo_crop_candidate([0.02, 0.55, 0.88, 0.05]),
+            ("skip", None),
+        )
+        # Mediocre all-around scores -> skipped!
+        self.assertEqual(
+            dt.classify_pseudo_crop_candidate([0.12, 0.30, 0.15, 0.10]),
+            ("skip", None),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
