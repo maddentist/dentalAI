@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: DentalAI UI, Inference, PDF & HL7 FHIR App Issues (dentalAI.UI)
+    url: https://github.com/maddentist/com.maddentist.dentalAI.WebUI/issues/new/choose
+    about: Report UI bugs, Blazor/WinUI desktop issues, PDF clinical summary sheets, or HL7 FHIR export issues in the companion app repository.
+  - name: Contributing Guide
+    url: https://github.com/maddentist/dentalAI/blob/master/CONTRIBUTING.md
+    about: Read local + Kaggle compatibility rules, anatomical mirroring invariants, and testing guidelines before opening a PR.

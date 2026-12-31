@@ -1,0 +1,48 @@
+name: Model Architecture / Accuracy Proposal
+description: Propose an improvement to tooth segmentation, pathology classification, data augmentation, or ONNX optimization
+title: "[ML Proposal]: "
+labels: ["enhancement", "ml-experiment"]
+body:
+  - type: dropdown
+    id: target_model
+    attributes:
+      label: Target Component
+      options:
+        - FDI Tooth Segmentation (teeth_fdi_seg.onnx)
+        - Tier 2 / 2.5 Tooth-Crop Pathology Classifier + Grad-CAM (disease_crop_cls.onnx)
+        - Panoramic Pathology Segmentation (disease_seg.onnx)
+        - Data Augmentation / Stratification / Pseudo-Labeling
+        - Evaluation Metrics / Confidence Calibration
+        - ONNX Export Size / Quantization / WebGPU Speed
+    validations:
+      required: true
+
+  - type: textarea
+    id: hypothesis
+    attributes:
+      label: Hypothesis & Motivation
+      description: Explain what clinical or statistical weakness this addresses (e.g., Periapical Lesion recall, wisdom tooth confusion, ONNX file size for browser download).
+    validations:
+      required: true
+
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed Approach & Constraints Check
+      description: Outline the architecture/training change and note compatibility with Kaggle `GPU T4 x2` (~20 GB `/kaggle/working`), static ONNX opset 12 (`dynamic=False`), and zero validation leakage.
+    validations:
+      required: true
+
+  - type: textarea
+    id: results
+    attributes:
+      label: Benchmark / Experiment Results (Optional)
+      description: If you already ran an experiment, share before/after `mAP50`, per-class AP50, Macro F1, and exported `.onnx` size.
+
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution Interest
+      options:
+        - label: I would like to implement and benchmark this in a Pull Request.
+          required: false

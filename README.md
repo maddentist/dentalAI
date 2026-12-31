@@ -102,6 +102,12 @@ Place your Kaggle API credentials in `kaggle.json` in the parent workspace direc
 
 ---
 
+## Contributing
+
+Contributions, bug reports, model experiments, and pull requests are welcome! Please read **[CONTRIBUTING.md](CONTRIBUTING.md)** for local + Kaggle compatibility rules, anatomical invariants, documentation expectations, and unit testing guidelines, and use the structured [GitHub Issue Templates](../../issues/new/choose) when opening an issue.
+
+---
+
 ## Authorship & License
 
 **Copyright © 2026 Mathieu A. Derbanne, DDS, MS, PhD**

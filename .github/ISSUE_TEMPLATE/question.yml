@@ -1,0 +1,26 @@
+name: Question / Help
+description: Ask a question about running local training, Kaggle Secrets, ONNX export, or syncing models to dentalAI.UI
+title: "[Question]: "
+labels: ["question"]
+body:
+  - type: dropdown
+    id: topic
+    attributes:
+      label: Topic
+      options:
+        - Local Python / GPU training setup
+        - Kaggle notebook setup & Secrets (HF_TOKEN, GITHUB_TOKEN, KAGGLE_JSON)
+        - Automated Kaggle -> GitHub Actions WinUI release trigger
+        - Syncing trained models into dentalAI.UI (sync-kaggle-models.ps1)
+        - ONNX Runtime Web export contract
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: question
+    attributes:
+      label: Your Question
+      description: Share your environment and what you are trying to accomplish (without pasting tokens or secrets).
+    validations:
+      required: true

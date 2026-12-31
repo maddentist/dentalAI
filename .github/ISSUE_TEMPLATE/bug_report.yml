@@ -1,0 +1,74 @@
+name: Training / Export Bug Report
+description: Report a failure in dataset prep, YOLO11-seg training, Tier 2/2.5 crop training, ONNX export, or Kaggle sync
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Security & Privacy Reminder:** Never paste API keys/tokens (`HF_TOKEN`, `GITHUB_TOKEN`, `kaggle.json`) or attach identifiable patient radiographs.
+
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Execution Environment
+      options:
+        - Kaggle Notebook (GPU T4 x2)
+        - Kaggle Notebook (Other GPU / CPU)
+        - Local Windows (CUDA GPU)
+        - Local Linux (CUDA GPU)
+        - Local CPU / macOS
+        - PowerShell sync script (sync-kaggle-models.ps1)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: stage
+    attributes:
+      label: Pipeline Stage
+      options:
+        - DENTEX dataset download (Hugging Face)
+        - Dataset conversion / stratification / FDI anatomical mirroring
+        - FDI YOLO11-seg training (teeth_fdi_seg.onnx)
+        - Semi-supervised FDI pseudo-labeling
+        - Panoramic Disease YOLO11-seg training (disease_seg.onnx)
+        - Tier 2 / 2.5 Tooth-Crop Pathology Classifier + Grad-CAM (disease_crop_cls.onnx)
+        - Evaluation & threshold calibration (*_eval_report.json)
+        - ONNX export / ONNX Runtime parity
+        - End-of-run export verification & GitHub Actions release trigger
+        - Kaggle-to-local sync script (sync-kaggle-models.ps1)
+    validations:
+      required: true
+
+  - type: input
+    id: versions
+    attributes:
+      label: Python / PyTorch / Ultralytics Versions
+      placeholder: "e.g., Python 3.11, torch 2.6, ultralytics 8.3.x, onnx 1.17"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the Bug & Steps to Reproduce
+      description: Include the exact CLI option or Python call (`trainer....`) that failed.
+    validations:
+      required: true
+
+  - type: textarea
+    id: traceback
+    attributes:
+      label: Error Traceback / Logs
+      description: Paste the full traceback (with any tokens or private paths redacted).
+      render: shell
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: safety_check
+    attributes:
+      label: Pre-submission Checklist
+      options:
+        - label: I confirmed no secrets (`HF_TOKEN`, `GITHUB_TOKEN`, `kaggle.json`) or identifiable patient images are included.
+          required: true

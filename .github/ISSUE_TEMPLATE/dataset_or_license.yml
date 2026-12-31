@@ -1,0 +1,25 @@
+name: Dataset, Attribution or Licensing Question
+description: Ask about DENTEX CC BY-NC-SA 4.0 terms, commercial retraining on proprietary radiographs, or scientific citations
+title: "[Dataset/License]: "
+labels: ["documentation", "triage"]
+body:
+  - type: dropdown
+    id: topic
+    attributes:
+      label: Topic
+      options:
+        - DENTEX dataset (CC BY-NC-SA 4.0 non-commercial terms)
+        - Retraining on a custom / commercially licensed clinical dataset
+        - Scientific paper citation or NOTICE attribution
+        - Apache-2.0 / Ultralytics AGPL-3.0 licensing clarification
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: Describe your question or proposed documentation/attribution update.
+    validations:
+      required: true
