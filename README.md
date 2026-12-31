@@ -16,7 +16,7 @@ Companion UI & inference repository: **[dentalAI.UI (`maddentist/com.maddentist.
 | Artifact | Task & Architecture | Highlights |
 | :--- | :--- | :--- |
 | **`teeth_fdi_seg.onnx`** | **FDI Tooth Segmentation** (32 permanent teeth: `11`–`18`, `21`–`28`, `31`–`38`, `41`–`48`) — Ultralytics YOLO11-seg | Keeps `fliplr=0.0` (blind flips break left/right quadrant numbering) and instead generates **anatomically valid mirrored training pairs** (`1x ↔ 2x`, `4x ↔ 3x`) exclusively in `train/`, iterative multi-label stratified splits, and optional **semi-supervised FDI pseudo-labeling** over DENTEX's ~2,969 extra panoramic X-rays with strict anatomical plausibility gating. |
-| **`disease_crop_cls.onnx`** | **Two-Stage Tooth-Crop Pathology Classifier** (4 classes: `Impacted`, `Caries`, `Periapical Lesion`, `Deep Caries`) — PyTorch / TorchVision `EfficientNet-B2` | Inspired by the DENTEX 2023 1st-place two-stage architecture (`sjtu-seiee-426`). Crops each tooth at native full radiograph resolution (`+25%` horizontal / `+30%` vertical context padding), applies 8×8 **CLAHE** contrast normalization, trains with **FDI Tooth-Position Conditioning**, `WeightedRandomSampler` + damped `BCEWithLogitsLoss`, and exports **Grad-CAM** spatial feature maps for lesion localization. |
+| **`disease_crop_cls.onnx`** | **Two-Stage Tooth-Crop Pathology Classifier** (4 classes: `Impacted`, `Caries`, `Periapical Lesion`, `Deep Caries`) — PyTorch / TorchVision `EfficientNet-B2` | Inspired by the DENTEX 2023 1st-place two-stage architecture (`sjtu-seiee-426`). Crops each tooth at native full radiograph resolution (Tier 2 `224px` symmetric `+25%`/`+30%` padding or Tier 2.5 `260px` directional `+50%` apical / `+15%` occlusal padding), applies 8×8 **CLAHE** contrast normalization, trains with **FDI Tooth-Position Conditioning**, Asymmetric Loss (**ASL**) / damped `BCEWithLogitsLoss`, optional semi-supervised crop pseudo-labeling (with Teacher-vs-Student auto-selection), and exports **Grad-CAM** spatial feature maps for lesion localization. |
 | **`disease_seg.onnx`** | **Panoramic Pathology Segmentation** (4 classes) — Ultralytics YOLO11-seg (`imgsz=1024`) | High-resolution panoramic segmentation with optional cross-task **`fdi → disease` backbone weight transfer** so pathology training starts from learned dental anatomy rather than generic COCO weights. |
 | **`*_eval_report.json`** | **Evaluation Reports** (`fdi_eval_report.json`, `disease_eval_report.json`, `disease_crop_eval_report.json`) | Per-class AP50, precision, recall, and optimal F1 confidence thresholds consumed directly by DentalAI's in-app **Model Information** dialog and inference cutoffs. |
 
@@ -26,10 +26,10 @@ Companion UI & inference repository: **[dentalAI.UI (`maddentist/com.maddentist.
 
 | File | Description |
 | :--- | :--- |
-| [`dental_trainer.py`](dental_trainer.py) | End-to-end DENTEX downloader, COCO-to-YOLO converter, stratified splitter, anatomical mirror & pseudo-label generator, multi-stage trainer (`fdi`, `disease`, `disease_crop`), evaluator, and static ONNX exporter. Works both interactively locally and programmatically on Kaggle. |
+| [`dental_trainer.py`](dental_trainer.py) | End-to-end DENTEX downloader, COCO-to-YOLO converter, stratified splitter, anatomical mirror & pseudo-label generator, multi-stage trainer (`fdi`, `disease`, `disease_crop`), evaluator, static ONNX exporter, and end-of-run export verifier + WinUI GitHub Actions release dispatcher (`finalize_and_trigger_release`). Works both interactively locally and programmatically on Kaggle. |
 | [`sync-kaggle-models.ps1`](sync-kaggle-models.ps1) | Zero-dependency PowerShell script (called automatically `BeforeBuild` by `dentalAI.UI/Directory.Build.targets`) that downloads the latest `.onnx` models and evaluation JSON reports from Kaggle into `exports/` and `../dentalAI.UI/com.maddentist.dentalAI.WebUI/wwwroot/models/`. |
 | [`train.bat`](train.bat) | Windows convenience launcher for running `dental_trainer.py` inside the local virtual environment. |
-| [`tests/`](tests/) | Python unit tests validating FDI mappings, anatomical mirroring, stratification, crop extraction, and pipeline helpers. |
+| [`tests/`](tests/) | Python `unittest` suite validating FDI mappings, anatomical mirroring, stratification, directional crop extraction, Grad-CAM ONNX Runtime parity, export verification, and GitHub Actions release dispatch. |
 
 ---
 
@@ -53,9 +53,9 @@ python dental_trainer.py
 
 Because Kaggle's `/kaggle/working` directory has a ~20 GB quota, run raw downloads and intermediate YOLO datasets in `/tmp` while writing final `.onnx` exports and evaluation JSON reports to `/kaggle/working/exports/`:
 
-1. Configure Kaggle Secrets (**Add-ons → Secrets**):
+1. Configure Kaggle Secrets (**Add-ons → Secrets** — make sure each secret's checkbox is **toggled ON** for the notebook):
    - `HF_TOKEN` — Hugging Face access token for `ibrahimhamamci/DENTEX`
-   - `GITHUB_TOKEN` — GitHub Personal Access Token used both to pull `dental_trainer.py` from `maddentist/dentalAI` (`master`) and to trigger the WinUI release workflow on `maddentist/com.maddentist.dentalAI.WebUI` (**Actions: Read and write** on a fine-grained PAT, or `repo` + `workflow` scopes on a classic PAT)
+   - `GITHUB_TOKEN` — GitHub Personal Access Token used both to pull `dental_trainer.py` from `maddentist/dentalAI` (`master`) and to trigger the WinUI release workflow on `maddentist/com.maddentist.dentalAI.WebUI` (**Contents: Read-only** + **Actions: Read and write** on a fine-grained PAT for both repos, or `repo` + `workflow` scopes on a classic PAT)
    - `KAGGLE_JSON` *(optional, recommended)* — Your `kaggle.json` contents (or `KAGGLE_API_TOKEN`) so the final cell can detect the current published Kaggle version `N` and instruct GitHub Actions to wait cleanly until version `N + 1` is committed before downloading the new ONNX models (otherwise CI falls back to a 90-second grace delay).
 2. Instantiate `DentalDualTrainer(raw_dir="/tmp/data_raw", datasets_root="/tmp/datasets", exports_dir="/kaggle/working/exports")` and invoke the desired pipeline stages.
 3. In the **final notebook cell**, verify all exported ONNX models / JSON reports and automatically dispatch the WinUI GitHub Actions release workflow:
@@ -64,7 +64,7 @@ Because Kaggle's `/kaggle/working` directory has a ~20 GB quota, run raw downloa
 result = trainer.finalize_and_trigger_release(
     require_crop_model=True,       # Requires teeth_fdi_seg.onnx + disease_crop_cls.onnx (set False for YOLO-only disease_seg.onnx)
     trigger_github_release=True,   # Triggers maddentist/com.maddentist.dentalAI.WebUI release-winui.yml
-    wait_for_kaggle_minutes=10,    # CI waits up to 10 min for Kaggle to finish committing v(N+1)
+    wait_for_kaggle_minutes=10,    # Keep <= 30 min; CI waits for Kaggle to finish committing v(N+1)
 )
 assert result["ok"], f"Export verification or release dispatch failed: {result}"
 ```
@@ -72,7 +72,7 @@ assert result["ok"], f"Export verification or release dispatch failed: {result}"
 > [!NOTE]
 > **Kaggle Saving Behavior (`Save & Run All` vs. `Quick Save`):** Kaggle does not provide a Python API inside a notebook cell to click the browser's **Quick Save** button on itself.
 > - **Recommended (`Save Version → Save & Run All`):** Kaggle commits `/kaggle/working/exports/` automatically the moment the final cell finishes, and the waiting GitHub Actions job downloads the new models and publishes a new WinUI GitHub Release (`win-x64` + `win-arm64`) with the bumped AI model version `xx`.
-> - **Interactive session:** Run the final cell and click **Save Version → Quick Save** right away; GitHub Actions waits for the newly saved version before pulling models.
+> - **Interactive session:** Run the final cell and click **Save Version → Quick Save** right away; GitHub Actions waits for the newly saved version before pulling models. As an additional safety net, `dentalAI.UI`'s `release-winui.yml` also runs a lightweight daily Ubuntu cron check (`05:00 UTC`) that automatically triggers a release whenever Kaggle has a newer model version than the latest GitHub Release.
 
 ### 3. Syncing Trained Models from Kaggle to `dentalAI.UI`
 
