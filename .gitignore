@@ -7,3 +7,5 @@ exports/
 *.pt
 HFtoken.txt
 *.log
+/tests/__pycache__
+/__pycache__
