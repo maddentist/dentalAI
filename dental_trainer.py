@@ -139,6 +139,11 @@ TOOTH_CROP_PAD_OCCLUSAL = 0.15
 # Filename prefix for semi-supervised Tier 2.5 pseudo-labeled tooth crops written to `train/`.
 PSEUDO_CROP_PREFIX = "pseudo_crop_"
 
+# Number of flip-invariant anatomical FDI position features passed to the Tier 3 crop classifier:
+# [is_upper (1.0/0.0), rank_1, rank_2, rank_3, rank_4, rank_5, rank_6, rank_7, rank_8].
+# Identical across left/right mirrors (1x <-> 2x, 4x <-> 3x) so horizontal flip & 2x TTA remain exact.
+FDI_POS_DIM = 9
+
 # CLAHE (Contrast Limited Adaptive Histogram Equalization) parameters matched in JS inference.
 TOOTH_CROP_CLAHE_CLIP = 2.0
 TOOTH_CROP_CLAHE_GRID = (8, 8)
@@ -782,6 +787,38 @@ def is_upper_fdi_idx(fdi_idx: int | None) -> bool | None:
     return int(FDI_CLASSES[int(fdi_idx)][0]) in (1, 2)
 
 
+def encode_fdi_position_features(fdi_idx: int | None) -> list[float]:
+    """
+    Encodes a canonical 0..31 FDI tooth class index into a 9-element flip-invariant anatomical
+    feature vector `[is_upper, rank_1, rank_2, ..., rank_8]` for FDI-conditioned pathology classification.
+
+    Why flip-invariant?
+        Horizontal mirroring swaps Q1 <-> Q2 and Q3 <-> Q4 while keeping both jaw (`is_upper`)
+        and mesial-distal tooth rank (`1..8`) unchanged. Thus `RandomHorizontalFlip` training and
+        2x Flip TTA share the exact same conditioning vector and pool statistical strength across
+        left and right jaws (e.g., wisdom teeth 18/28 and 38/48).
+
+    Args:
+        fdi_idx: Canonical FDI class index `0..31`, or `None` when unknown.
+
+    Returns:
+        list[float]: Length-9 float vector (all zeros if `fdi_idx` is `None` or out of range).
+    """
+    vec = [0.0] * FDI_POS_DIM
+    if fdi_idx is None:
+        return vec
+    idx = int(fdi_idx)
+    if not (0 <= idx < len(FDI_CLASSES)):
+        return vec
+
+    fdi_code = FDI_CLASSES[idx]
+    quadrant = int(fdi_code[0])  # 1..4
+    rank = int(fdi_code[1])      # 1..8
+    vec[0] = 1.0 if quadrant in (1, 2) else 0.0
+    vec[rank] = 1.0  # indices 1..8 correspond to tooth ranks 1..8
+    return vec
+
+
 def compute_tooth_crop_box(
     x1: float,
     y1: float,
@@ -1201,28 +1238,130 @@ def compute_multilabel_eval_metrics(
     }
 
 
+class FdiConditionedToothCropModel(nn.Module):
+    """
+    FDI-conditioned multi-label tooth-crop pathology classifier with exact built-in Grad-CAM support.
+
+    Architecture:
+        1. Convolutional backbone (`efficientnet_b2`, `efficientnet_b0`, `convnext_tiny`, or
+           `resnet34`) extracts spatial feature map `F` of shape `(B, C_feat, H_f, W_f)`.
+        2. Global Average Pooling summarizes visual evidence into `(B, C_feat)`.
+        3. Lightweight anatomical MLP embeds the 9-dim flip-invariant FDI position vector
+           `[is_upper, rank_1..8]` into `(B, 32)`.
+        4. A single linear classification head maps `[pooled_visual, fdi_emb]` -> 4 pathology logits.
+
+    Exact Grad-CAM property:
+        Because the visual branch flows directly from Global Average Pooling into a linear layer
+        `W_vis = head.weight[:, :C_feat]`, applying a 1x1 convolution `ReLU(conv2d(F, W_vis))`
+        produces the exact mathematical Grad-CAM spatial attribution map `(B, 4, H_f, W_f)` inside
+        ONNX inference with zero extra parameters and zero backpropagation in the browser!
+    """
+
+    def __init__(
+        self,
+        backbone: str = "efficientnet_b2",
+        num_classes: int = len(DISEASE_CLASSES),
+        fdi_dim: int = FDI_POS_DIM,
+        pos_emb_dim: int = 32,
+        pretrained: bool = True,
+    ):
+        super().__init__()
+        self.backbone_name = backbone.lower().strip()
+        self.num_classes = num_classes
+        self.fdi_dim = fdi_dim
+
+        if self.backbone_name == "efficientnet_b2":
+            weights = tv_models.EfficientNet_B2_Weights.DEFAULT if pretrained else None
+            base = tv_models.efficientnet_b2(weights=weights)
+            self.features: nn.Module = base.features
+            self.feature_dim = int(base.classifier[1].in_features)
+        elif self.backbone_name == "efficientnet_b0":
+            weights = tv_models.EfficientNet_B0_Weights.DEFAULT if pretrained else None
+            base = tv_models.efficientnet_b0(weights=weights)
+            self.features = base.features
+            self.feature_dim = int(base.classifier[1].in_features)
+        elif self.backbone_name == "convnext_tiny":
+            weights = tv_models.ConvNeXt_Tiny_Weights.DEFAULT if pretrained else None
+            base = tv_models.convnext_tiny(weights=weights)
+            self.features = base.features
+            self.feature_dim = int(base.classifier[2].in_features)
+        elif self.backbone_name == "resnet34":
+            weights = tv_models.ResNet34_Weights.DEFAULT if pretrained else None
+            base = tv_models.resnet34(weights=weights)
+            self.features = nn.Sequential(
+                base.conv1, base.bn1, base.relu, base.maxpool,
+                base.layer1, base.layer2, base.layer3, base.layer4,
+            )
+            self.feature_dim = int(base.fc.in_features)
+        else:
+            raise ValueError(
+                f"Unsupported tooth-crop backbone '{backbone}'. "
+                "Choose one of: efficientnet_b2, efficientnet_b0, convnext_tiny, resnet34."
+            )
+
+        self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
+        self.pos_mlp = nn.Sequential(
+            nn.Linear(fdi_dim, pos_emb_dim),
+            nn.SiLU(inplace=True),
+            nn.Dropout(p=0.1),
+        )
+        self.dropout = nn.Dropout(p=0.3)
+        self.head = nn.Linear(self.feature_dim + pos_emb_dim, num_classes)
+
+    def forward_with_features(
+        self,
+        x: torch.Tensor,
+        fdi_pos: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Runs a forward pass returning both the final spatial feature map `(B, C_feat, H_f, W_f)`
+        (used for exact Grad-CAM calculation) and raw pathology logits `(B, num_classes)`.
+        """
+        feat_map = self.features(x)
+        pooled = self.avgpool(feat_map).flatten(1)
+        if fdi_pos is None:
+            fdi_pos = torch.zeros(x.shape[0], self.fdi_dim, dtype=x.dtype, device=x.device)
+        pos_emb = self.pos_mlp(fdi_pos)
+        fused = torch.cat([pooled, pos_emb], dim=1)
+        logits = self.head(self.dropout(fused))
+        return feat_map, logits
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        fdi_pos: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Returns raw pathology logits `(B, num_classes)`."""
+        _, logits = self.forward_with_features(x, fdi_pos)
+        return logits
+
+
 def build_tooth_crop_model(
     backbone: str = "efficientnet_b2",
     num_classes: int = len(DISEASE_CLASSES),
     pretrained: bool = True,
+    fdi_conditioned: bool = False,
 ) -> nn.Module:
     """
-    Constructs a multi-label PyTorch CNN classifier for Tier 2 native-resolution tooth crops.
-
-    Supported backbones:
-        - `"efficientnet_b2"` (default): ~31 MB ONNX, opset-12 rock-solid, strong on medical X-rays.
-        - `"efficientnet_b0"`: ~16 MB ONNX, ultra-lightweight browser footprint.
-        - `"convnext_tiny"`: ~109 MB ONNX, strong modern ConvNet representation.
-        - `"resnet34"`: ~84 MB ONNX, classic residual baseline.
+    Constructs a multi-label PyTorch CNN classifier for Tier 2 / 2.5 / 3 tooth crops.
 
     Args:
-        backbone: Architecture slug.
+        backbone: Architecture slug (`efficientnet_b2`, `efficientnet_b0`, `convnext_tiny`, `resnet34`).
         num_classes: Output logit count (default `4` for DENTEX pathologies).
         pretrained: When True, initializes from ImageNet-1K pretrained torchvision weights.
+        fdi_conditioned: When True (Tier 3), returns an `FdiConditionedToothCropModel` fusing
+            9-dim flip-invariant FDI position features and exposing exact Grad-CAM spatial maps.
 
     Returns:
         nn.Module: Classifier outputting raw logits of shape `(B, num_classes)`.
     """
+    if fdi_conditioned:
+        return FdiConditionedToothCropModel(
+            backbone=backbone,
+            num_classes=num_classes,
+            pretrained=pretrained,
+        )
+
     key = backbone.lower().strip()
     if key == "efficientnet_b2":
         weights = tv_models.EfficientNet_B2_Weights.DEFAULT if pretrained else None
@@ -1459,7 +1598,7 @@ def select_best_crop_report(
 
 
 class _SigmoidExportWrapper(nn.Module):
-    """Wraps a raw-logit classifier during ONNX export so browser inference receives `[0, 1]` probabilities."""
+    """Wraps a legacy unconditioned classifier during ONNX export so browser inference receives `[0, 1]` probabilities."""
 
     def __init__(self, base_model: nn.Module):
         super().__init__()
@@ -1469,10 +1608,32 @@ class _SigmoidExportWrapper(nn.Module):
         return torch.sigmoid(self.base_model(x))
 
 
+class _ConditionedCamExportWrapper(nn.Module):
+    """
+    Wraps an `FdiConditionedToothCropModel` for ONNX export so a single static forward pass yields:
+        - `probs` `[1, 4]`: Post-sigmoid multi-label pathology probabilities in `[0, 1]`.
+        - `cams` `[1, 4, H_f, W_f]`: Exact non-negative Grad-CAM class activation maps for all 4
+          pathologies, computed via 1x1 convolution of the final feature map with the visual slice
+          of the linear head weights (zero extra parameters, zero browser backpropagation).
+    """
+
+    def __init__(self, conditioned_model: FdiConditionedToothCropModel):
+        super().__init__()
+        self.model = conditioned_model
+
+    def forward(self, images: torch.Tensor, fdi_pos: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        feat_map, logits = self.model.forward_with_features(images, fdi_pos)
+        probs = torch.sigmoid(logits)
+        # Visual slice of linear head weights: [num_classes, feature_dim, 1, 1]
+        vis_weights = self.model.head.weight[:, : self.model.feature_dim].unsqueeze(-1).unsqueeze(-1)
+        cams = torch.relu(nn.functional.conv2d(feat_map, vis_weights))
+        return probs, cams
+
+
 class ToothCropDataset(Dataset):
     """
-    PyTorch Dataset loading pre-extracted CLAHE `224x224` panoramic tooth crops and their 4-class
-    multi-hot pathology targets from `manifest.json`.
+    PyTorch Dataset loading pre-extracted CLAHE panoramic tooth crops, optional 9-dim flip-invariant
+    FDI tooth-position features, and 4-class multi-hot pathology targets from `manifest.json`.
     """
 
     def __init__(
@@ -1481,14 +1642,18 @@ class ToothCropDataset(Dataset):
         records: list[dict[str, Any]],
         crop_size: int = TOOTH_CROP_SIZE,
         is_train: bool = True,
+        return_fdi_pos: bool = False,
+        fdi_dropout_prob: float = 0.10,
     ):
         self.dataset_dir = Path(dataset_dir)
         self.records = records
         self.is_train = is_train
+        self.return_fdi_pos = return_fdi_pos
+        self.fdi_dropout_prob = float(fdi_dropout_prob)
 
         if is_train:
-            # Dental-safe augmentations: horizontal flip (symmetric pathologies), mild rotation/scale,
-            # radiographic exposure jitter, and mild random erasing to improve generalization.
+            # Dental-safe augmentations: horizontal flip (symmetric pathologies & flip-invariant FDI pos),
+            # mild rotation/scale, radiographic exposure jitter, and mild random erasing.
             self.transform = tv_transforms.Compose([
                 tv_transforms.Resize((crop_size, crop_size)),
                 tv_transforms.RandomHorizontalFlip(p=0.5),
@@ -1513,13 +1678,23 @@ class ToothCropDataset(Dataset):
     def __len__(self) -> int:
         return len(self.records)
 
-    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def __getitem__(self, idx: int):
         rec = self.records[idx]
         img_path = self.dataset_dir / rec["file"]
         with Image.open(img_path) as im:
             rgb = im.convert("RGB")
         tensor_x = self.transform(rgb)
         tensor_y = torch.tensor(rec["labels"], dtype=torch.float32)
+
+        if self.return_fdi_pos:
+            # Randomly drop FDI conditioning 10% of the time during training so the CNN never
+            # over-relies on position priors and always learns sharp visual lesion features.
+            if self.is_train and self.fdi_dropout_prob > 0.0 and random.random() < self.fdi_dropout_prob:
+                fdi_vec = [0.0] * FDI_POS_DIM
+            else:
+                fdi_vec = encode_fdi_position_features(rec.get("fdi_idx"))
+            return tensor_x, torch.tensor(fdi_vec, dtype=torch.float32), tensor_y
+
         return tensor_x, tensor_y
 
 
@@ -3036,7 +3211,7 @@ class DentalDualTrainer:
         # Step 3: Run FDI detector in batches to discover every sound tooth & jaw side on the 705 X-rays.
         pred_device = device[0] if isinstance(device, list) and device else device
         fdi_model = YOLO(str(fdi_model_path), task="segment")
-        detected_teeth_by_img: dict[int, list[tuple[tuple[float, float, float, float], bool | None]]] = {}
+        detected_teeth_by_img: dict[int, list[tuple[tuple[float, float, float, float], int | None]]] = {}
 
         for start in tqdm(
             range(0, len(all_img_ids), max(1, batch_size)),
@@ -3060,13 +3235,13 @@ class DentalDualTrainer:
                 )
 
             for iid, res in zip(chunk_ids, results):
-                teeth_list: list[tuple[tuple[float, float, float, float], bool | None]] = []
+                teeth_list: list[tuple[tuple[float, float, float, float], int | None]] = []
                 if res.boxes is not None and len(res.boxes) > 0:
                     xyxys = res.boxes.xyxy.cpu().tolist()
                     clss = res.boxes.cls.cpu().tolist()
                     for xyxy, cls_val in zip(xyxys, clss):
                         box = (float(xyxy[0]), float(xyxy[1]), float(xyxy[2]), float(xyxy[3]))
-                        teeth_list.append((box, is_upper_fdi_idx(int(cls_val))))
+                        teeth_list.append((box, int(cls_val)))
                 detected_teeth_by_img[iid] = teeth_list
 
         # Step 4: Extract and save CLAHE square crops for every abnormal & verified-sound tooth.
@@ -3084,10 +3259,11 @@ class DentalDualTrainer:
             abnormal_boxes = [g["box"] for g in abnormal_groups]
 
             with Image.open(src_path) as full_im:
-                # 4a. Save every ground-truth abnormal tooth (multi-label).
+                # 4a. Save every ground-truth abnormal tooth (multi-label + canonical FDI index).
                 for idx, grp in enumerate(abnormal_groups):
+                    grp_fdi_idx = grp.get("fdi_idx")
                     if directional_apical_pad:
-                        upper_flag = is_upper_fdi_idx(grp.get("fdi_idx"))
+                        upper_flag = is_upper_fdi_idx(grp_fdi_idx)
                         if upper_flag is None:
                             cy = 0.5 * (grp["box"][1] + grp["box"][3])
                             upper_flag = cy < (img_h * 0.5)
@@ -3102,6 +3278,7 @@ class DentalDualTrainer:
                     target_records.append({
                         "file": rel_file,
                         "image_id": iid,
+                        "fdi_idx": grp_fdi_idx,
                         "is_abnormal": True,
                         "is_pseudo": False,
                         "labels": grp["labels"],
@@ -3113,10 +3290,11 @@ class DentalDualTrainer:
 
                 # 4b. Save FDI-detected teeth strictly outside any abnormal tooth (max IoU < sound_max_iou).
                 sound_idx = 0
-                for det_box, det_is_upper in detected_teeth_by_img.get(iid, []):
+                for det_box, det_fdi_idx in detected_teeth_by_img.get(iid, []):
                     max_iou = max((compute_box_iou(det_box, ab) for ab in abnormal_boxes), default=0.0)
                     if max_iou >= sound_max_iou:
                         continue
+                    det_is_upper = is_upper_fdi_idx(det_fdi_idx)
                     if directional_apical_pad:
                         upper_flag = det_is_upper if det_is_upper is not None else (0.5 * (det_box[1] + det_box[3]) < img_h * 0.5)
                     else:
@@ -3130,6 +3308,7 @@ class DentalDualTrainer:
                     target_records.append({
                         "file": rel_file,
                         "image_id": iid,
+                        "fdi_idx": det_fdi_idx,
                         "is_abnormal": False,
                         "is_pseudo": False,
                         "labels": [0] * len(DISEASE_CLASSES),
@@ -3266,7 +3445,13 @@ class DentalDualTrainer:
         use_amp = torch_device.type == "cuda"
         ckpt = torch.load(teacher_path, map_location="cpu", weights_only=True)
         backbone = ckpt.get("backbone", "efficientnet_b2")
-        teacher_model = build_tooth_crop_model(backbone=backbone, num_classes=len(DISEASE_CLASSES), pretrained=False)
+        teacher_fdi_cond = bool(ckpt.get("fdi_conditioned", False))
+        teacher_model = build_tooth_crop_model(
+            backbone=backbone,
+            num_classes=len(DISEASE_CLASSES),
+            pretrained=False,
+            fdi_conditioned=teacher_fdi_cond,
+        )
         teacher_model.load_state_dict(ckpt["state_dict"])
         teacher_model.to(torch_device).eval()
 
@@ -3279,7 +3464,7 @@ class DentalDualTrainer:
 
         log.info(
             f"\n=== [Tier 2.5] Generating Tooth-Crop Pseudo-Labels (2x Flip TTA) ===\n"
-            f"teacher={teacher_path} ({backbone}) | extra_xrays={len(extra_images)} | "
+            f"teacher={teacher_path} ({backbone}, fdi_cond={teacher_fdi_cond}) | extra_xrays={len(extra_images)} | "
             f"crop_size={eff_crop_size} | pos_thresholds={eff_pos_thresholds} | "
             f"neg_max_prob={neg_max_prob} | max_pseudo_sound={max_pseudo_sound}"
         )
@@ -3309,13 +3494,16 @@ class DentalDualTrainer:
 
             crops_pil: list[Image.Image] = []
             tensors: list[torch.Tensor] = []
+            fdi_indices: list[int] = []
+            fdi_pos_tensors: list[torch.Tensor] = []
 
             with Image.open(img_path) as full_im:
                 _, img_h = full_im.size
                 for xyxy, cls_val in zip(xyxys, clss):
+                    fdi_i = int(cls_val)
                     box = (float(xyxy[0]), float(xyxy[1]), float(xyxy[2]), float(xyxy[3]))
                     if eff_directional:
-                        upper_flag = is_upper_fdi_idx(int(cls_val))
+                        upper_flag = is_upper_fdi_idx(fdi_i)
                         if upper_flag is None:
                             upper_flag = (0.5 * (box[1] + box[3])) < (img_h * 0.5)
                     else:
@@ -3325,6 +3513,8 @@ class DentalDualTrainer:
                     )
                     crops_pil.append(crop_im)
                     tensors.append(eval_transform(crop_im))
+                    fdi_indices.append(fdi_i)
+                    fdi_pos_tensors.append(torch.tensor(encode_fdi_position_features(fdi_i), dtype=torch.float32))
 
             if not tensors:
                 continue
@@ -3333,17 +3523,23 @@ class DentalDualTrainer:
             probs_all: list[np.ndarray] = []
             with torch.no_grad():
                 for start in range(0, len(tensors), max(1, batch_size)):
-                    xb = torch.stack(tensors[start : start + max(1, batch_size)]).to(torch_device, non_blocking=use_amp)
+                    end = start + max(1, batch_size)
+                    xb = torch.stack(tensors[start:end]).to(torch_device, non_blocking=use_amp)
                     with torch.amp.autocast("cuda", enabled=use_amp):
-                        p_orig = torch.sigmoid(teacher_model(xb))
-                        p_flip = torch.sigmoid(teacher_model(torch.flip(xb, dims=[3])))
+                        if teacher_fdi_cond:
+                            fb = torch.stack(fdi_pos_tensors[start:end]).to(torch_device, non_blocking=use_amp)
+                            p_orig = torch.sigmoid(teacher_model(xb, fb))
+                            p_flip = torch.sigmoid(teacher_model(torch.flip(xb, dims=[3]), fb))
+                        else:
+                            p_orig = torch.sigmoid(teacher_model(xb))
+                            p_flip = torch.sigmoid(teacher_model(torch.flip(xb, dims=[3])))
                         p_avg = 0.5 * (p_orig + p_flip)
                     probs_all.append(p_avg.float().cpu().numpy())
 
             probs_np = np.concatenate(probs_all, axis=0)
             stem = img_path.stem
 
-            for idx, (crop_im, prob_vec) in enumerate(zip(crops_pil, probs_np)):
+            for idx, (crop_im, fdi_i, prob_vec) in enumerate(zip(crops_pil, fdi_indices, probs_np)):
                 category, labels = classify_pseudo_crop_candidate(
                     prob_vec.tolist(),
                     pos_thresholds=eff_pos_thresholds,
@@ -3362,6 +3558,7 @@ class DentalDualTrainer:
                 manifest["train"].append({
                     "file": rel_file,
                     "image_id": -1,
+                    "fdi_idx": fdi_i,
                     "is_abnormal": category == "abnormal",
                     "is_pseudo": True,
                     "labels": labels,
@@ -3402,12 +3599,20 @@ class DentalDualTrainer:
         crop_size: int = TOOTH_CROP_SIZE,
     ) -> Path:
         """
-        Exports a trained Tier 2 tooth-crop classifier wrapped with `Sigmoid` to a static-shape
-        `[1, 3, crop_size, crop_size]` opset-12 ONNX model at `self.exports_dir / disease_crop_cls.onnx`.
+        Exports a trained tooth-crop pathology classifier to a static-shape opset-12 ONNX model at
+        `self.exports_dir / disease_crop_cls.onnx`.
+
+        Export contract:
+            - When `model` is an `FdiConditionedToothCropModel` (Tier 3):
+                - Inputs:  `images [1, 3, crop_size, crop_size]`, `fdi_pos [1, 9]`
+                - Outputs: `probs [1, 4]` (post-sigmoid), `cams [1, 4, H_f, W_f]` (exact Grad-CAM maps)
+            - When `model` is a legacy unconditioned classifier (Tier 2 / 2.5):
+                - Input:   `images [1, 3, crop_size, crop_size]`
+                - Output:  `probs [1, 4]` (post-sigmoid)
 
         Args:
             model: Trained PyTorch classifier returning raw logits `(B, 4)`.
-            crop_size: Square crop dimension in pixels (default `224`).
+            crop_size: Square crop dimension in pixels (default `224`; `260` for Tier 2.5/3).
 
         Returns:
             Path: Destination path of the exported `.onnx` model.
@@ -3415,20 +3620,34 @@ class DentalDualTrainer:
         self.exports_dir.mkdir(parents=True, exist_ok=True)
         dest_path = self.exports_dir / DISEASE_CROP_ONNX_NAME
 
-        wrapper = _SigmoidExportWrapper(model).cpu().eval()
-        dummy = torch.zeros(1, 3, crop_size, crop_size, dtype=torch.float32)
+        is_conditioned = isinstance(model, FdiConditionedToothCropModel)
+        dummy_img = torch.zeros(1, 3, crop_size, crop_size, dtype=torch.float32)
+
+        if is_conditioned:
+            wrapper: nn.Module = _ConditionedCamExportWrapper(model).cpu().eval()
+            dummy_fdi = torch.zeros(1, FDI_POS_DIM, dtype=torch.float32)
+            dummy_inputs: Any = (dummy_img, dummy_fdi)
+            export_kwargs: dict[str, Any] = {
+                "opset_version": 12,
+                "input_names": ["images", "fdi_pos"],
+                "output_names": ["probs", "cams"],
+                "do_constant_folding": True,
+            }
+        else:
+            wrapper = _SigmoidExportWrapper(model).cpu().eval()
+            dummy_inputs = dummy_img
+            export_kwargs = {
+                "opset_version": 12,
+                "input_names": ["images"],
+                "output_names": ["probs"],
+                "do_constant_folding": True,
+            }
 
         # Prefer legacy TorchScript ONNX exporter on PyTorch 2.x for clean opset-12 web compatibility.
-        export_kwargs: dict[str, Any] = {
-            "opset_version": 12,
-            "input_names": ["images"],
-            "output_names": ["probs"],
-            "do_constant_folding": True,
-        }
         try:
-            torch.onnx.export(wrapper, dummy, str(dest_path), dynamo=False, **export_kwargs)
+            torch.onnx.export(wrapper, dummy_inputs, str(dest_path), dynamo=False, **export_kwargs)
         except TypeError:
-            torch.onnx.export(wrapper, dummy, str(dest_path), **export_kwargs)
+            torch.onnx.export(wrapper, dummy_inputs, str(dest_path), **export_kwargs)
 
         # Simplify the ONNX graph when onnxslim is installed (already bundled with Ultralytics).
         try:
@@ -3441,7 +3660,8 @@ class DentalDualTrainer:
             pass
 
         size_mb = dest_path.stat().st_size / (1024 ** 2)
-        log.info(f"[tier2] Exported tooth-crop classifier ONNX -> {dest_path} ({size_mb:.1f} MB)")
+        mode_tag = "FDI-conditioned + Grad-CAM" if is_conditioned else "unconditioned"
+        log.info(f"[tier2] Exported {mode_tag} tooth-crop ONNX -> {dest_path} ({size_mb:.1f} MB)")
         return dest_path
 
     def train_disease_crop_classifier(
@@ -3455,6 +3675,8 @@ class DentalDualTrainer:
         patience: int = 8,
         loss_type: str = "asl",
         val_flip_tta: bool = True,
+        fdi_conditioned: bool = True,
+        fdi_dropout_prob: float = 0.10,
         init_checkpoint: Path | str | None = None,
         run_name: str = "dentex_disease_crop_cls",
         device: Any = None,
@@ -3463,32 +3685,10 @@ class DentalDualTrainer:
         save_report: bool = True,
     ) -> dict[str, Any] | None:
         """
-        Trains the Tier 2 / 2.5 multi-label native-resolution tooth-crop pathology classifier with
-        imbalance-aware sampling (`WeightedRandomSampler`) and Asymmetric Loss (`loss_type="asl"`)
-        or damped `BCEWithLogitsLoss` (`loss_type="bce"`), selects the best checkpoint by macro
-        validation Average Precision (mAP, with optional 2x Flip TTA matching browser inference),
-        writes `disease_crop_eval_report.json`, and exports `disease_crop_cls.onnx`.
-
-        Args:
-            backbone: Torchvision architecture (`"efficientnet_b2"`, `"efficientnet_b0"`,
-                `"convnext_tiny"`, or `"resnet34"`).
-            crop_size: Square crop dimension in pixels (`224` for Tier 2, `260` for Tier 2.5).
-            epochs: Maximum training epochs (default `30`).
-            batch_size: Mini-batch size (default `32`).
-            lr: Initial AdamW learning rate (default `3e-4`).
-            weight_decay: AdamW weight decay (default `1e-2`).
-            patience: Early-stopping patience measured on macro validation AP (default `8`).
-            loss_type: `"asl"` (Asymmetric Loss, default for Tier 2.5) or `"bce"`.
-            val_flip_tta: When True, evaluates validation with 2x horizontal-flip TTA matching `yoloInterop.js`.
-            init_checkpoint: Optional `.pt` checkpoint to initialize student weights from a teacher model.
-            run_name: Subfolder name under `self.runs_dir` for saving `weights/best.pt`.
-            device: PyTorch device spec (auto-detected if `None`).
-            workers: DataLoader worker count.
-            do_export: When True, exports `disease_crop_cls.onnx` from the best checkpoint.
-            save_report: When True, writes `exports/disease_crop_eval_report.json`.
-
-        Returns:
-            dict[str, Any] | None: Evaluation report dictionary, or `None` if manifest was missing.
+        Trains the Tier 2 / 2.5 / 3 multi-label native-resolution tooth-crop pathology classifier
+        with optional FDI tooth-position conditioning (`fdi_conditioned=True`), exact Grad-CAM ONNX
+        export, imbalance-aware sampling (`WeightedRandomSampler`), Asymmetric Loss (`loss_type="asl"`),
+        and 2x Flip TTA validation.
         """
         crop_dir = self.datasets_root / "dentex_disease_crops"
         manifest_path = crop_dir / "manifest.json"
@@ -3517,8 +3717,22 @@ class DentalDualTrainer:
         num_workers = workers if torch_device.type != "cpu" else 0
 
         # Step 2: Build datasets, imbalance-aware WeightedRandomSampler, and loss function.
-        train_ds = ToothCropDataset(crop_dir, train_records, crop_size=crop_size, is_train=True)
-        val_ds = ToothCropDataset(crop_dir, val_records, crop_size=crop_size, is_train=False)
+        train_ds = ToothCropDataset(
+            crop_dir,
+            train_records,
+            crop_size=crop_size,
+            is_train=True,
+            return_fdi_pos=fdi_conditioned,
+            fdi_dropout_prob=fdi_dropout_prob,
+        )
+        val_ds = ToothCropDataset(
+            crop_dir,
+            val_records,
+            crop_size=crop_size,
+            is_train=False,
+            return_fdi_pos=fdi_conditioned,
+            fdi_dropout_prob=0.0,
+        )
 
         max_pw = 4.0 if loss_type == "asl" else 12.0
         pos_weights, sample_weights = compute_multilabel_class_weights(
@@ -3547,7 +3761,12 @@ class DentalDualTrainer:
         )
 
         pretrained_init = init_checkpoint is None
-        model = build_tooth_crop_model(backbone=backbone, num_classes=len(DISEASE_CLASSES), pretrained=pretrained_init)
+        model = build_tooth_crop_model(
+            backbone=backbone,
+            num_classes=len(DISEASE_CLASSES),
+            pretrained=pretrained_init,
+            fdi_conditioned=fdi_conditioned,
+        )
         if init_checkpoint is not None and Path(init_checkpoint).exists():
             ckpt_in = torch.load(init_checkpoint, map_location="cpu", weights_only=True)
             model.load_state_dict(ckpt_in["state_dict"])
@@ -3582,10 +3801,10 @@ class DentalDualTrainer:
         }
 
         log.info(
-            f"\n=== [Tier 2] Training Tooth-Crop Pathology Classifier ({run_name}) ===\n"
-            f"backbone={backbone} | crop_size={crop_size} | loss={loss_type} | val_tta={val_flip_tta} | "
-            f"pad_mode={crop_padding_meta['mode']} | epochs={epochs} | batch={batch_size} | "
-            f"lr={lr} | device={torch_device} | pos_weights={pos_weights}"
+            f"\n=== [Tier 2/3] Training Tooth-Crop Pathology Classifier ({run_name}) ===\n"
+            f"backbone={backbone} | crop_size={crop_size} | fdi_cond={fdi_conditioned} | "
+            f"loss={loss_type} | val_tta={val_flip_tta} | pad_mode={crop_padding_meta['mode']} | "
+            f"epochs={epochs} | batch={batch_size} | lr={lr} | device={torch_device} | pos_weights={pos_weights}"
         )
 
         best_val_ap = -1.0
@@ -3598,14 +3817,23 @@ class DentalDualTrainer:
             running_loss = 0.0
             seen_batches = 0
 
-            for xb, yb in train_loader:
-                xb = xb.to(torch_device, non_blocking=use_amp)
-                yb = yb.to(torch_device, non_blocking=use_amp)
-
+            for batch in train_loader:
                 optimizer.zero_grad(set_to_none=True)
-                with torch.amp.autocast("cuda", enabled=use_amp):
-                    logits = model(xb)
-                    loss = criterion(logits, yb)
+                if fdi_conditioned:
+                    xb, fb, yb = batch
+                    xb = xb.to(torch_device, non_blocking=use_amp)
+                    fb = fb.to(torch_device, non_blocking=use_amp)
+                    yb = yb.to(torch_device, non_blocking=use_amp)
+                    with torch.amp.autocast("cuda", enabled=use_amp):
+                        logits = model(xb, fb)
+                        loss = criterion(logits, yb)
+                else:
+                    xb, yb = batch
+                    xb = xb.to(torch_device, non_blocking=use_amp)
+                    yb = yb.to(torch_device, non_blocking=use_amp)
+                    with torch.amp.autocast("cuda", enabled=use_amp):
+                        logits = model(xb)
+                        loss = criterion(logits, yb)
 
                 scaler.scale(loss).backward()
                 scaler.step(optimizer)
@@ -3622,13 +3850,25 @@ class DentalDualTrainer:
             all_true: list[np.ndarray] = []
             all_probs: list[np.ndarray] = []
             with torch.no_grad():
-                for xb, yb in val_loader:
-                    xb = xb.to(torch_device, non_blocking=use_amp)
-                    with torch.amp.autocast("cuda", enabled=use_amp):
-                        probs = torch.sigmoid(model(xb))
-                        if val_flip_tta:
-                            probs_flip = torch.sigmoid(model(torch.flip(xb, dims=[3])))
-                            probs = 0.5 * (probs + probs_flip)
+                for batch in val_loader:
+                    if fdi_conditioned:
+                        xb, fb, yb = batch
+                        xb = xb.to(torch_device, non_blocking=use_amp)
+                        fb = fb.to(torch_device, non_blocking=use_amp)
+                        with torch.amp.autocast("cuda", enabled=use_amp):
+                            probs = torch.sigmoid(model(xb, fb))
+                            if val_flip_tta:
+                                # FDI position features [is_upper, rank_1..8] are 100% flip-invariant!
+                                probs_flip = torch.sigmoid(model(torch.flip(xb, dims=[3]), fb))
+                                probs = 0.5 * (probs + probs_flip)
+                    else:
+                        xb, yb = batch
+                        xb = xb.to(torch_device, non_blocking=use_amp)
+                        with torch.amp.autocast("cuda", enabled=use_amp):
+                            probs = torch.sigmoid(model(xb))
+                            if val_flip_tta:
+                                probs_flip = torch.sigmoid(model(torch.flip(xb, dims=[3])))
+                                probs = 0.5 * (probs + probs_flip)
                     all_true.append(yb.numpy().astype(np.int32))
                     all_probs.append(probs.float().cpu().numpy())
 
@@ -3653,12 +3893,15 @@ class DentalDualTrainer:
                 best_report["imgsz"] = crop_size
                 best_report["loss_type"] = loss_type
                 best_report["val_flip_tta"] = val_flip_tta
+                best_report["fdi_conditioned"] = fdi_conditioned
+                best_report["has_gradcam"] = fdi_conditioned
                 best_report["crop_padding"] = crop_padding_meta
                 best_report["weights"] = str(best_pt_path)
                 torch.save(
                     {
                         "backbone": backbone,
                         "crop_size": crop_size,
+                        "fdi_conditioned": fdi_conditioned,
                         "crop_padding": crop_padding_meta,
                         "state_dict": model.state_dict(),
                     },
@@ -3691,7 +3934,12 @@ class DentalDualTrainer:
 
         if do_export and best_pt_path.exists():
             ckpt = torch.load(best_pt_path, map_location="cpu", weights_only=True)
-            best_model = build_tooth_crop_model(backbone=backbone, num_classes=len(DISEASE_CLASSES), pretrained=False)
+            best_model = build_tooth_crop_model(
+                backbone=backbone,
+                num_classes=len(DISEASE_CLASSES),
+                pretrained=False,
+                fdi_conditioned=bool(ckpt.get("fdi_conditioned", fdi_conditioned)),
+            )
             best_model.load_state_dict(ckpt["state_dict"])
             self.export_disease_crop_onnx(best_model, crop_size=crop_size)
 
@@ -3733,6 +3981,7 @@ class DentalDualTrainer:
             lr=lr,
             loss_type="bce",
             val_flip_tta=True,
+            fdi_conditioned=False,
             device=device,
             workers=workers,
             do_export=True,
@@ -3896,6 +4145,7 @@ class DentalDualTrainer:
                         backbone=ckpt.get("backbone", backbone),
                         num_classes=len(DISEASE_CLASSES),
                         pretrained=False,
+                        fdi_conditioned=bool(ckpt.get("fdi_conditioned", True)),
                     )
                     best_model.load_state_dict(ckpt["state_dict"])
                     self.export_disease_crop_onnx(best_model, crop_size=int(ckpt.get("crop_size", crop_size)))
@@ -3908,6 +4158,7 @@ class DentalDualTrainer:
                 lr=teacher_lr,
                 loss_type="asl",
                 val_flip_tta=True,
+                fdi_conditioned=True,
                 run_name="dentex_disease_crop_cls",
                 device=device,
                 workers=workers,

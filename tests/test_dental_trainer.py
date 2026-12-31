@@ -612,6 +612,69 @@ class TestTier2ToothCropClassifierPipeline(unittest.TestCase):
 
         self.assertEqual(dt.select_best_crop_report(None, None), ("none", None))
 
+    def test_encode_fdi_position_features_is_flip_invariant(self):
+        """Left/right mirror teeth share identical [is_upper, rank_1..8] conditioning features."""
+        v18 = dt.encode_fdi_position_features(dt.FDI_TO_IDX["18"])
+        v28 = dt.encode_fdi_position_features(dt.FDI_TO_IDX["28"])
+        v36 = dt.encode_fdi_position_features(dt.FDI_TO_IDX["36"])
+        v46 = dt.encode_fdi_position_features(dt.FDI_TO_IDX["46"])
+
+        self.assertEqual(len(v18), dt.FDI_POS_DIM)
+        self.assertEqual(v18, v28)
+        self.assertEqual(v36, v46)
+        self.assertEqual(v18, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+        self.assertEqual(v36, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+        self.assertEqual(dt.encode_fdi_position_features(None), [0.0] * dt.FDI_POS_DIM)
+
+    def test_export_fdi_conditioned_gradcam_onnx_and_verify_runtime_outputs(self):
+        """Exports FDI-conditioned model with exact Grad-CAM output and verifies live ORT parity."""
+        import numpy as np
+        import onnx
+        import onnxruntime as ort
+        import torch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            trainer = dt.DentalDualTrainer(
+                raw_dir=tmp_path / "raw",
+                datasets_root=tmp_path / "datasets",
+                exports_dir=tmp_path / "exports",
+                runs_dir=tmp_path / "runs",
+            )
+            model = dt.build_tooth_crop_model(
+                "efficientnet_b0", num_classes=4, pretrained=False, fdi_conditioned=True
+            )
+            exported = trainer.export_disease_crop_onnx(model, crop_size=224)
+            self.assertTrue(exported.exists())
+
+            onnx_model = onnx.load(str(exported))
+            onnx.checker.check_model(onnx_model)
+
+            input_names = [i.name for i in onnx_model.graph.input]
+            output_names = [o.name for o in onnx_model.graph.output]
+            self.assertEqual(input_names, ["images", "fdi_pos"])
+            self.assertEqual(output_names, ["probs", "cams"])
+
+            # Run live ONNX Runtime inference and verify numerical parity with PyTorch wrapper.
+            rng = np.random.default_rng(7)
+            x_np = rng.standard_normal((1, 3, 224, 224)).astype(np.float32)
+            fdi_np = np.array([dt.encode_fdi_position_features(dt.FDI_TO_IDX["46"])], dtype=np.float32)
+
+            sess = ort.InferenceSession(str(exported), providers=["CPUExecutionProvider"])
+            ort_probs, ort_cams = sess.run(None, {"images": x_np, "fdi_pos": fdi_np})
+
+            self.assertEqual(ort_probs.shape, (1, 4))
+            self.assertEqual(ort_cams.shape[:2], (1, 4))
+            self.assertGreaterEqual(ort_cams.shape[2], 5)
+            self.assertTrue(np.all((ort_probs >= 0.0) & (ort_probs <= 1.0)))
+            self.assertTrue(np.all(ort_cams >= 0.0))
+
+            wrapper = dt._ConditionedCamExportWrapper(model).eval()
+            with torch.no_grad():
+                pt_probs, pt_cams = wrapper(torch.from_numpy(x_np), torch.from_numpy(fdi_np))
+            np.testing.assert_allclose(ort_probs, pt_probs.numpy(), atol=1e-4)
+            np.testing.assert_allclose(ort_cams, pt_cams.numpy(), atol=1e-4)
+
 
 if __name__ == "__main__":
     unittest.main()
