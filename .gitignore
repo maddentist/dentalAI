@@ -3,7 +3,9 @@ datasets/
 venv/
 runs/
 exports/
+__pycache__/
 
+*.pyc
 *.pt
 HFtoken.txt
 *.log
