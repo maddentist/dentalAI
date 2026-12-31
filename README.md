@@ -1,0 +1,97 @@
+# DentalAI — Panoramic FDI & Pathology Training & ONNX Export Pipeline
+
+> [!WARNING]
+> **Clinical & Research Disclaimer:** DentalAI training scripts and exported ONNX models are intended strictly for **informational and research purposes**. Resulting models are **not certified medical devices** and **must not be used for medical or dental diagnosis where prohibited by law**. Additionally, weights trained on the DENTEX dataset (`CC BY-NC-SA 4.0`) are **non-commercial only**.
+
+This repository contains the Python / PyTorch / Ultralytics training, evaluation, and static ONNX export pipeline for **DentalAI**, along with a PowerShell sync tool that pulls trained artifacts from Kaggle directly into the client application.
+
+Companion UI & inference repository: **[dentalAI.UI (`maddentist/com.maddentist.dentalAI.WebUI`)](https://github.com/maddentist/com.maddentist.dentalAI.WebUI)**
+
+---
+
+## Pipeline Architecture
+
+`dental_trainer.py` downloads and converts the Hugging Face **[DENTEX](https://huggingface.co/datasets/ibrahimhamamci/DENTEX)** panoramic radiograph dataset and produces fixed-shape ONNX models (`dynamic=False`, `opset=12`, `simplify=True`) ready for client-side **ONNX Runtime Web** (WebGPU / WASM) inference:
+
+| Artifact | Task & Architecture | Highlights |
+| :--- | :--- | :--- |
+| **`teeth_fdi_seg.onnx`** | **FDI Tooth Segmentation** (32 permanent teeth: `11`–`18`, `21`–`28`, `31`–`38`, `41`–`48`) — Ultralytics YOLO11-seg | Keeps `fliplr=0.0` (blind flips break left/right quadrant numbering) and instead generates **anatomically valid mirrored training pairs** (`1x ↔ 2x`, `4x ↔ 3x`) exclusively in `train/`, iterative multi-label stratified splits, and optional **semi-supervised FDI pseudo-labeling** over DENTEX's ~2,969 extra panoramic X-rays with strict anatomical plausibility gating. |
+| **`disease_crop_cls.onnx`** | **Two-Stage Tooth-Crop Pathology Classifier** (4 classes: `Impacted`, `Caries`, `Periapical Lesion`, `Deep Caries`) — PyTorch / TorchVision `EfficientNet-B2` | Inspired by the DENTEX 2023 1st-place two-stage architecture (`sjtu-seiee-426`). Crops each tooth at native full radiograph resolution (`+25%` horizontal / `+30%` vertical context padding), applies 8×8 **CLAHE** contrast normalization, trains with **FDI Tooth-Position Conditioning**, `WeightedRandomSampler` + damped `BCEWithLogitsLoss`, and exports **Grad-CAM** spatial feature maps for lesion localization. |
+| **`disease_seg.onnx`** | **Panoramic Pathology Segmentation** (4 classes) — Ultralytics YOLO11-seg (`imgsz=1024`) | High-resolution panoramic segmentation with optional cross-task **`fdi → disease` backbone weight transfer** so pathology training starts from learned dental anatomy rather than generic COCO weights. |
+| **`*_eval_report.json`** | **Evaluation Reports** (`fdi_eval_report.json`, `disease_eval_report.json`, `disease_crop_eval_report.json`) | Per-class AP50, precision, recall, and optimal F1 confidence thresholds consumed directly by DentalAI's in-app **Model Information** dialog and inference cutoffs. |
+
+---
+
+## Repository Contents
+
+| File | Description |
+| :--- | :--- |
+| [`dental_trainer.py`](dental_trainer.py) | End-to-end DENTEX downloader, COCO-to-YOLO converter, stratified splitter, anatomical mirror & pseudo-label generator, multi-stage trainer (`fdi`, `disease`, `disease_crop`), evaluator, and static ONNX exporter. Works both interactively locally and programmatically on Kaggle. |
+| [`sync-kaggle-models.ps1`](sync-kaggle-models.ps1) | Zero-dependency PowerShell script (called automatically `BeforeBuild` by `dentalAI.UI/Directory.Build.targets`) that downloads the latest `.onnx` models and evaluation JSON reports from Kaggle into `exports/` and `../dentalAI.UI/com.maddentist.dentalAI.WebUI/wwwroot/models/`. |
+| [`train.bat`](train.bat) | Windows convenience launcher for running `dental_trainer.py` inside the local virtual environment. |
+| [`tests/`](tests/) | Python unit tests validating FDI mappings, anatomical mirroring, stratification, crop extraction, and pipeline helpers. |
+
+---
+
+## Usage
+
+### 1. Local Execution
+
+```powershell
+# Create and activate a virtual environment
+python -m venv venv
+.\venv\Scripts\Activate.ps1
+
+# Install core dependencies
+pip install ultralytics torch torchvision opencv-python pillow numpy scikit-learn tqdm huggingface_hub onnx onnxsim
+
+# Launch the interactive CLI menu
+python dental_trainer.py
+```
+
+### 2. Kaggle Notebook (`GPU T4 x2`)
+
+Because Kaggle's `/kaggle/working` directory has a ~20 GB quota, run raw downloads and intermediate YOLO datasets in `/tmp` while writing final `.onnx` exports and evaluation JSON reports to `/kaggle/working/exports/`:
+
+1. Configure Kaggle Secrets:
+   - `HF_TOKEN` — Hugging Face access token for `ibrahimhamamci/DENTEX`
+   - `GITHUB_TOKEN` — GitHub token (if pulling from a private repo) to fetch `dental_trainer.py` directly from `master`
+2. Instantiate `DentalDualTrainer(raw_dir="/tmp/data_raw", datasets_root="/tmp/datasets", exports_dir="/kaggle/working/exports")` and invoke the desired pipeline stages.
+
+### 3. Syncing Trained Models from Kaggle to `dentalAI.UI`
+
+Place your Kaggle API credentials in `kaggle.json` in the parent workspace directory (`../kaggle.json`), then run:
+
+```powershell
+# Check remote Kaggle kernel version & available exports without downloading
+.\sync-kaggle-models.ps1 -CheckOnly
+
+# Sync latest models & evaluation JSON reports (respects 5-minute cooldown)
+.\sync-kaggle-models.ps1
+
+# Force a fresh download ignoring cooldown and cached fingerprints
+.\sync-kaggle-models.ps1 -Force
+```
+
+---
+
+## Scientific & Dataset Attributions
+
+- **DENTEX Dataset & Benchmark (`CC BY-NC-SA 4.0`):**
+  [Hugging Face — `ibrahimhamamci/DENTEX`](https://huggingface.co/datasets/ibrahimhamamci/DENTEX)
+  - Hamamci, I. E., Er, S., Simsar, E., et al., *"DENTEX: An Abnormal Tooth Detection with Dental Enumeration and Diagnosis Benchmark for Panoramic X-rays"*, MICCAI 2023 ([arXiv:2305.19112](https://arxiv.org/abs/2305.19112)).
+  - Hamamci, I. E., et al., *"Diffusion-based hierarchical multi-label object detection to analyze panoramic dental x-rays"*, MICCAI 2023, pp. 389–399 (Springer).
+- **DENTEX 2023 Challenge 1st-Place Two-Stage Strategy (`sjtu-seiee-426`):**
+  - He, L., Liu, Y., & Wang, L., *"Integrated Segmentation and Detection Models for Dentex Challenge 2023"*, Shanghai Jiao Tong University, MICCAI 2023 ([arXiv:2308.14161](https://arxiv.org/abs/2308.14161)).
+
+---
+
+## Authorship & License
+
+**Copyright © 2026 Mathieu A. Derbanne, DDS, MS, PhD**
+
+- **Training & sync scripts:** Licensed under the **[Apache License, Version 2.0](LICENSE)**. Redistributions and derivative works must retain the attribution notices in **[NOTICE](NOTICE)**.
+- **Upstream restrictions:**
+  - **DENTEX dataset & derived weights:** Licensed under **[CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)** (**Non-Commercial**). Commercial deployment requires retraining on commercially licensed or proprietary clinical radiographs.
+  - **Ultralytics YOLO11:** Licensed under **[AGPL-3.0](https://www.gnu.org/licenses/agpl-3.0.en.html)** (or a commercial Ultralytics Enterprise License).
+- See [NOTICE](NOTICE) for full third-party framework and library attributions.

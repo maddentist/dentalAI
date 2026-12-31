@@ -1,0 +1,93 @@
+DentalAI — Panoramic FDI & Pathology Training & ONNX Export Pipeline
+Copyright 2026 Mathieu A. Derbanne, DDS, MS, PhD
+
+This product includes software developed by Mathieu A. Derbanne, DDS, MS, PhD,
+licensed under the Apache License, Version 2.0 (see the accompanying LICENSE file).
+In accordance with Section 4(d) of the Apache License, Version 2.0, any
+redistribution or derivative work must retain the attribution notices in this
+NOTICE file.
+
+================================================================================
+CLINICAL & REGULATORY DISCLAIMER
+================================================================================
+
+DentalAI training scripts and exported AI models are intended strictly for
+informational and research purposes. Resulting models are not certified medical
+devices (not CE-marked under EU MDR, not FDA cleared/approved) and must not be
+used for medical or dental diagnosis where prohibited by law.
+
+================================================================================
+SCOPE OF APACHE 2.0 LICENSE & UPSTREAM ML / DATASET RESTRICTIONS
+================================================================================
+
+The Apache License 2.0 applies to the DentalAI training, evaluation, and export
+scripts authored for this repository. Datasets, pre-trained weights, and third-
+party ML frameworks carry their own separate license terms:
+
+1. DENTEX Dataset & Derived Model Weights — CC BY-NC-SA 4.0 (NON-COMMERCIAL)
+   Training pipelines targeting the DENTEX dataset produce weights derived from
+   data licensed under Creative Commons Attribution-NonCommercial-ShareAlike 4.0
+   International (CC BY-NC-SA 4.0). Such datasets and trained weights are
+   strictly restricted to non-commercial research use and may NOT be deployed
+   in a commercial product without retraining on commercially licensed or
+   proprietary clinical data (or obtaining a separate commercial license from
+   the DENTEX authors).
+
+2. Ultralytics YOLO11 — AGPL-3.0
+   The YOLO11 segmentation training and export stages rely on Ultralytics
+   (licensed under GNU Affero General Public License v3.0, AGPL-3.0). Closed-
+   source commercial use requires an Ultralytics Enterprise License or replacing
+   the YOLO11 stage with a permissively licensed segmentation model.
+
+================================================================================
+SCIENTIFIC & DATASET ATTRIBUTIONS
+================================================================================
+
+- DENTEX Dataset & Benchmark (CC BY-NC-SA 4.0)
+  Dataset repository: https://huggingface.co/datasets/ibrahimhamamci/DENTEX
+  Citations:
+    * Hamamci, I. E., Er, S., Simsar, E., Yuksel, A. E., Gultekin, S.,
+      Ozdemir, S. D., Yang, K., Li, H. B., Pati, S., Stadlinger, B.,
+      Mehltretter, A., Rücker, M., Ozdemir, O. F., & Menze, B. (2023).
+      "DENTEX: An Abnormal Tooth Detection with Dental Enumeration and
+      Diagnosis Benchmark for Panoramic X-rays." MICCAI 2023 / arXiv:2305.19112.
+    * Hamamci, I. E., Er, S., Simsar, E., et al. (2023).
+      "Diffusion-based hierarchical multi-label object detection to analyze
+      panoramic dental x-rays." MICCAI 2023, pp. 389-399 (Springer).
+
+- DENTEX 2023 Challenge 1st-Place Two-Stage Strategy (sjtu-seiee-426)
+  Citation:
+    * He, L., Liu, Y., & Wang, L. (2023).
+      "Integrated Segmentation and Detection Models for Dentex Challenge 2023."
+      Shanghai Jiao Tong University, MICCAI 2023.
+  Contribution acknowledged: Inspired DentalAI's two-stage pipeline combining
+  panoramic FDI tooth segmentation with high-resolution per-tooth cropped
+  pathology classification.
+
+================================================================================
+THIRD-PARTY OPEN-SOURCE FRAMEWORKS & LIBRARIES
+================================================================================
+
+- Ultralytics YOLO11 (Ultralytics Inc.) — AGPL-3.0 / Enterprise License
+  https://github.com/ultralytics/ultralytics
+
+- PyTorch & TorchVision (PyTorch Foundation / Linux Foundation) — BSD-3-Clause
+  https://github.com/pytorch/pytorch
+
+- OpenCV (OpenCV Team) — Apache License 2.0
+  https://github.com/opencv/opencv
+
+- ONNX & ONNX Simplifier — Apache License 2.0 / MIT License
+  https://github.com/onnx/onnx
+
+- Hugging Face Hub (Hugging Face Inc.) — Apache License 2.0
+  https://github.com/huggingface/huggingface_hub
+
+- Pillow (PIL Fork) — MIT-CMU License
+  https://github.com/python-pillow/Pillow
+
+- NumPy & scikit-learn — BSD-3-Clause License
+  https://numpy.org/ | https://scikit-learn.org/
+
+- tqdm — MIT / MPL-2.0 License
+  https://github.com/tqdm/tqdm
