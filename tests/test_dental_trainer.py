@@ -596,6 +596,22 @@ class TestTier2ToothCropClassifierPipeline(unittest.TestCase):
             ("skip", None),
         )
 
+    def test_select_best_crop_report_keeps_stronger_teacher_over_weaker_student(self):
+        """Auto-selection never overwrites a higher-mAP Teacher with a weaker Student."""
+        teacher = {"box": {"mAP50": 0.6899}, "weights": "teacher.pt"}
+        weaker_student = {"box": {"mAP50": 0.6709}, "weights": "student.pt"}
+        stronger_student = {"box": {"mAP50": 0.7150}, "weights": "student2.pt"}
+
+        stage, chosen = dt.select_best_crop_report(teacher, weaker_student)
+        self.assertEqual(stage, "teacher")
+        self.assertEqual(chosen["weights"], "teacher.pt")
+
+        stage, chosen = dt.select_best_crop_report(teacher, stronger_student)
+        self.assertEqual(stage, "student")
+        self.assertEqual(chosen["weights"], "student2.pt")
+
+        self.assertEqual(dt.select_best_crop_report(None, None), ("none", None))
+
 
 if __name__ == "__main__":
     unittest.main()

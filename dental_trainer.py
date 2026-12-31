@@ -1427,6 +1427,37 @@ def classify_pseudo_crop_candidate(
     return "abnormal", [1 if p >= t else 0 for p, t in zip(probs, thresholds)]
 
 
+def select_best_crop_report(
+    teacher_report: dict[str, Any] | None,
+    student_report: dict[str, Any] | None,
+) -> tuple[str, dict[str, Any] | None]:
+    """
+    Compares Tier 2.5 Teacher and Student validation reports on the untouched ground-truth split
+    and selects whichever achieved the higher macro validation `mAP50`, preventing a noisy
+    pseudo-labeled Student from ever overwriting a stronger pure-GT Teacher.
+
+    Args:
+        teacher_report: Validation report dictionary produced by the pure-GT Teacher model.
+        student_report: Validation report dictionary produced by the pseudo-labeled Student model.
+
+    Returns:
+        tuple[str, dict | None]: `(stage_name, winning_report)` where `stage_name` is
+        `"student"`, `"teacher"`, or `"none"`.
+    """
+    if teacher_report is None and student_report is None:
+        return "none", None
+    if teacher_report is None:
+        return "student", student_report
+    if student_report is None:
+        return "teacher", teacher_report
+
+    teacher_map = float(teacher_report.get("box", {}).get("mAP50", 0.0))
+    student_map = float(student_report.get("box", {}).get("mAP50", 0.0))
+    if student_map > teacher_map:
+        return "student", student_report
+    return "teacher", teacher_report
+
+
 class _SigmoidExportWrapper(nn.Module):
     """Wraps a raw-logit classifier during ONNX export so browser inference receives `[0, 1]` probabilities."""
 
@@ -3717,7 +3748,7 @@ class DentalDualTrainer:
         batch_size: int = 32,
         teacher_lr: float = 3e-4,
         student_lr: float = 1.5e-4,
-        use_pseudo_labels: bool = True,
+        use_pseudo_labels: bool = False,
         pos_thresholds: list[float] | None = None,
         neg_max_prob: float = 0.06,
         max_pseudo_sound: int = 6000,
@@ -3731,23 +3762,23 @@ class DentalDualTrainer:
         End-to-end Tier 2.5 orchestrator targeting rare `Periapical Lesion` and `Deep Caries`:
             1. Extracts native-resolution `260x260` CLAHE tooth crops with **anatomically directional
                apical padding** (`+50%` root-apex side, `+15%` occlusal side, `+25%` interproximal).
-            2. Trains a Teacher classifier with **Asymmetric Loss (ASL)** + 2x Flip TTA validation.
-            3. (Optional, default True) Runs the Teacher with 2x Flip TTA over DENTEX's ~2,898 extra
-               non-disease `training_data` panoramic X-rays (~80,000 teeth) to harvest high-confidence
-               pseudo-labeled abnormal & sound tooth crops into `train/` only.
-            4. Fine-tunes the Student classifier from Teacher weights on `GT + clean pseudo-labels`,
-               saves `disease_crop_eval_report.json` (with `crop_padding` metadata), and exports
-               `disease_crop_cls.onnx`.
+            2. Trains a pure-GT classifier with **Asymmetric Loss (ASL)** + 2x Flip TTA validation.
+            3. (Optional, default False) When `use_pseudo_labels=True`, harvests high-confidence
+               tooth crops across DENTEX's ~2,898 unseen `training_data` panoramic X-rays, fine-tunes
+               a Student model, and automatically exports **whichever of Teacher vs. Student achieved
+               the higher untouched validation mAP** so a weaker Student can never overwrite a
+               stronger Teacher.
 
         Args:
             backbone: Torchvision architecture (default `"efficientnet_b2"`).
             crop_size: Square crop dimension in pixels (default `260` native EfficientNet-B2).
-            teacher_epochs: Epochs for the Tier 2.5 teacher model (default `25`).
-            student_epochs: Epochs for the Tier 2.5 student fine-tuning (default `25`).
+            teacher_epochs: Epochs for the pure-GT Tier 2.5 model (default `25`).
+            student_epochs: Epochs for optional Student fine-tuning when `use_pseudo_labels=True`.
             batch_size: Mini-batch size (default `32`).
-            teacher_lr: Initial AdamW LR for teacher training (default `3e-4`).
-            student_lr: Initial AdamW LR for student fine-tuning (default `1.5e-4`).
-            use_pseudo_labels: When True, harvests high-confidence tooth crops from the 2,898 extra X-rays.
+            teacher_lr: Initial AdamW LR for pure-GT training (default `3e-4`).
+            student_lr: Initial AdamW LR for Student fine-tuning (default `1.5e-4`).
+            use_pseudo_labels: Opt-in semi-supervised crop pseudo-labeling (default `False` because
+                clean GT + directional apical padding + ASL typically outperforms noisy pseudo-labels).
             pos_thresholds: Per-class positive acceptance cutoffs (default `[0.85, 0.85, 0.80, 0.85]`).
             neg_max_prob: Max probability across all 4 classes required to accept a pseudo sound tooth.
             max_pseudo_sound: Cap on pseudo-labeled sound crops (default `6000`).
@@ -3759,7 +3790,7 @@ class DentalDualTrainer:
 
         Returns:
             dict[str, Any]: Summary containing `manifest_path`, `teacher_report`, `pseudo_summary`,
-            and `student_report`.
+            `student_report`, `selected_stage`, and `selected_report`.
         """
         device, workers = self.detect_device()
         summary: dict[str, Any] = {
@@ -3767,6 +3798,8 @@ class DentalDualTrainer:
             "teacher_report": None,
             "pseudo_summary": None,
             "student_report": None,
+            "selected_stage": "none",
+            "selected_report": None,
         }
 
         # Stage 1: Build directionally padded 260x260 CLAHE tooth-crop dataset (80/20 radiograph split).
@@ -3798,7 +3831,7 @@ class DentalDualTrainer:
                 device=device,
                 workers=workers,
                 do_export=False,
-                save_report=True,
+                save_report=False,
             )
             summary["teacher_report"] = teacher_report
             if teacher_report is None:
@@ -3821,9 +3854,9 @@ class DentalDualTrainer:
                 device=device,
             )
 
-            # Stage 2c: Fine-tune Student on GT + high-confidence pseudo-labels and export ONNX.
+            # Stage 2c: Fine-tune Student on GT + high-confidence pseudo-labels without overwriting exports yet.
             log.info("\n=== [Tier 2.5] Stage 2c: Fine-Tuning Tooth-Crop Student (GT + Pseudo-Labels) ===")
-            summary["student_report"] = self.train_disease_crop_classifier(
+            student_report = self.train_disease_crop_classifier(
                 backbone=backbone,
                 crop_size=crop_size,
                 epochs=student_epochs,
@@ -3835,11 +3868,39 @@ class DentalDualTrainer:
                 run_name="dentex_disease_crop_cls",
                 device=device,
                 workers=workers,
-                do_export=True,
-                save_report=True,
+                do_export=False,
+                save_report=False,
             )
+            summary["student_report"] = student_report
+
+            # Stage 2d: Safeguard — export strictly whichever model scored higher on untouched validation.
+            winner_stage, winner_report = select_best_crop_report(teacher_report, student_report)
+            summary["selected_stage"] = winner_stage
+            summary["selected_report"] = winner_report
+
+            if winner_report is not None:
+                t_map = float(teacher_report.get("box", {}).get("mAP50", 0.0))
+                s_map = float(student_report.get("box", {}).get("mAP50", 0.0)) if student_report else 0.0
+                log.info(
+                    f"[tier2.5] Auto-selection: Teacher mAP={t_map:.4f} vs Student mAP={s_map:.4f} "
+                    f"-> exporting winning '{winner_stage}' checkpoint!"
+                )
+                self.exports_dir.mkdir(parents=True, exist_ok=True)
+                report_path = self.exports_dir / DISEASE_CROP_REPORT_NAME
+                report_path.write_text(json.dumps(winner_report, indent=2), encoding="utf-8")
+
+                winner_pt = Path(winner_report["weights"])
+                if winner_pt.exists():
+                    ckpt = torch.load(winner_pt, map_location="cpu", weights_only=True)
+                    best_model = build_tooth_crop_model(
+                        backbone=ckpt.get("backbone", backbone),
+                        num_classes=len(DISEASE_CLASSES),
+                        pretrained=False,
+                    )
+                    best_model.load_state_dict(ckpt["state_dict"])
+                    self.export_disease_crop_onnx(best_model, crop_size=int(ckpt.get("crop_size", crop_size)))
         else:
-            summary["student_report"] = self.train_disease_crop_classifier(
+            report = self.train_disease_crop_classifier(
                 backbone=backbone,
                 crop_size=crop_size,
                 epochs=teacher_epochs,
@@ -3853,6 +3914,9 @@ class DentalDualTrainer:
                 do_export=True,
                 save_report=True,
             )
+            summary["teacher_report"] = report
+            summary["selected_stage"] = "teacher" if report is not None else "none"
+            summary["selected_report"] = report
 
         return summary
 
@@ -3892,7 +3956,7 @@ class DentalDualTrainer:
 
         if action == "10":
             backbone = input("Backbone (efficientnet_b2 / efficientnet_b0 / convnext_tiny) [default=efficientnet_b2]: ").strip() or "efficientnet_b2"
-            use_pl = input("Enable semi-supervised tooth-crop pseudo-labeling (~2,898 X-rays)? [Y/n]: ").strip().lower() != "n"
+            use_pl = input("Enable experimental tooth-crop pseudo-labeling (~2,898 X-rays)? [y/N]: ").strip().lower() == "y"
             self.run_tier25_pipeline(backbone=backbone, use_pseudo_labels=use_pl)
             return
 
