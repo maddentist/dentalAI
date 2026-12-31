@@ -1,0 +1,35 @@
+# =============================================================================
+# Automatically adds newly opened Issues and Pull Requests to the unified
+# DentalAI GitHub Project board: https://github.com/users/maddentist/projects/4
+#
+# Security note:
+#   `pull_request_target` is used so fork PRs can be added to the project board.
+#   This workflow NEVER checks out PR code and NEVER runs untrusted scripts; it
+#   exclusively invokes GitHub's official `actions/add-to-project@v1` action.
+#
+# Required repository secret:
+#   ADD_TO_PROJECT_PAT — Classic GitHub Personal Access Token with `project`
+#   (and `repo` for private repositories).
+# =============================================================================
+
+name: Add Issue or PR to DentalAI Project
+
+on:
+  issues:
+    types: [opened, reopened]
+  pull_request_target:
+    types: [opened, reopened]
+
+permissions: {}
+
+jobs:
+  add-to-project:
+    name: Add to DentalAI Project (#4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Add item to @maddentist's Dental AI project
+        uses: actions/add-to-project@v1
+        with:
+          project-url: https://github.com/users/maddentist/projects/4
+          github-token: ${{ secrets.ADD_TO_PROJECT_PAT }}
