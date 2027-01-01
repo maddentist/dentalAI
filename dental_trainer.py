@@ -3773,7 +3773,13 @@ class DentalDualTrainer:
             if best_weights is None:
                 continue
 
-            report = self.evaluate_model("fdi", weights_path=best_weights, imgsz=imgsz)
+            report = self.evaluate_pipeline(
+                "fdi",
+                weights_path=best_weights,
+                imgsz=imgsz,
+                device=device,
+                save_report=False,
+            )
             if report is None:
                 continue
 

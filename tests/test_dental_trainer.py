@@ -942,6 +942,56 @@ class FdiResolutionAblationTests(unittest.TestCase):
         self.assertIsNone(summary["recommended_imgsz"])
         self.assertEqual(summary["results"], [])
 
+    def test_run_fdi_resolution_ablation_calls_evaluate_pipeline_and_preserves_prod_onnx(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trainer = dt.DentalDualTrainer(
+                raw_dir=root / "raw",
+                datasets_root=root / "datasets",
+                exports_dir=root / "exports",
+                runs_dir=root / "runs",
+            )
+            prod_onnx = trainer.exports_dir / "teeth_fdi_seg.onnx"
+            trainer.exports_dir.mkdir(parents=True, exist_ok=True)
+            prod_onnx.write_bytes(b"prod-fdi-onnx")
+
+            fake_weights = root / "best.pt"
+            fake_weights.write_bytes(b"fake-pt")
+
+            def fake_export(key: str, weights_path: Path | None = None, imgsz: int = 640) -> Path:
+                prod_onnx.write_bytes(f"candidate-{imgsz}".encode("utf-8"))
+                return prod_onnx
+
+            fake_reports = {
+                640: {"box": {"mAP50": 0.977, "mAP50_95": 0.574}, "mask": {"mAP50": 0.960, "mAP50_95": 0.490}},
+                1024: {"box": {"mAP50": 0.980, "mAP50_95": 0.610}, "mask": {"mAP50": 0.968, "mAP50_95": 0.535}},
+            }
+
+            with (
+                mock.patch.object(trainer, "detect_device", return_value=(0, 2)),
+                mock.patch.object(trainer, "prepare_dataset", return_value=root / "data.yaml"),
+                mock.patch.object(trainer, "train_pipeline", return_value=fake_weights),
+                mock.patch.object(
+                    trainer,
+                    "evaluate_pipeline",
+                    side_effect=lambda key, weights_path=None, imgsz=None, device=None, save_report=True: dict(fake_reports[imgsz]),
+                ) as mock_eval,
+                mock.patch.object(trainer, "export_onnx", side_effect=fake_export),
+            ):
+                summary = trainer.run_fdi_resolution_ablation(imgsz_list=(640, 1024), epochs=1, export_candidates=True)
+
+            self.assertEqual(mock_eval.call_count, 2)
+            self.assertEqual(summary["recommended_imgsz"], 1024)
+            # Production ONNX must be untouched; candidate ONNX files saved alongside.
+            self.assertEqual(prod_onnx.read_bytes(), b"prod-fdi-onnx")
+            self.assertEqual((trainer.exports_dir / "teeth_fdi_seg_res640.onnx").read_bytes(), b"candidate-640")
+            self.assertEqual((trainer.exports_dir / "teeth_fdi_seg_res1024.onnx").read_bytes(), b"candidate-1024")
+            self.assertTrue((trainer.exports_dir / "fdi_resolution_ablation_report.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
