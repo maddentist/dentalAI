@@ -1354,7 +1354,7 @@ def get_tier1_config(
         ValueError: If `key` is not `"fdi"` or `"disease"`.
     """
     if key == "fdi":
-        effective_imgsz = imgsz if imgsz is not None else 640
+        effective_imgsz = imgsz if imgsz is not None else 1024
         return {
             "model": model,
             "imgsz": effective_imgsz,
@@ -2404,7 +2404,7 @@ class DentalDualTrainer:
                 "json_filter": lambda name: "enumeration" in name and "disease" not in name,
                 "run_name": "dentex_fdi_seg",
                 "export_name": "teeth_fdi_seg.onnx",
-                "default_imgsz": 640,
+                "default_imgsz": 1024,
             },
             "disease": {
                 "title": "Dental Pathology Segmentation (4 classes)",
@@ -3380,8 +3380,8 @@ class DentalDualTrainer:
             key: Pipeline identifier (`"fdi"` or `"disease"`).
             weights_path: Explicit path to `best.pt`. If `None`, automatically locates the most
                 recently modified matching `best.pt` under `self.runs_dir` / current directory.
-            imgsz: Square export input size (must match `FdiInputSize=640` / `DiseaseInputSize=1024`
-                in `DentalInferenceService.cs` unless the UI constant is updated to match).
+            imgsz: Square export input size (must match `FdiInputSize=1024` / `DiseaseInputSize=1024`
+                in `DentalInferenceService.cs`, or match `fdi_eval_report.json` `imgsz`).
 
         Returns:
             Path | None: Destination path of the copied `.onnx` file, or `None` if weights were missing.
@@ -3563,7 +3563,7 @@ class DentalDualTrainer:
     def run_tier1_pipeline(
         self,
         model: str = "yolo11m-seg.pt",
-        fdi_imgsz: int = 640,
+        fdi_imgsz: int = 1024,
         disease_imgsz: int = 1024,
         use_pseudo_labels: bool = True,
         pseudo_min_conf: float = 0.65,

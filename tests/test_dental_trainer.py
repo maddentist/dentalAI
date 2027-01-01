@@ -290,7 +290,8 @@ class TestThresholdsConfigAndDatasetPipeline(unittest.TestCase):
         dis_cfg = dt.get_tier1_config("disease")
 
         self.assertEqual(fdi_cfg["fliplr"], 0.0)
-        self.assertEqual(fdi_cfg["imgsz"], 640)
+        self.assertEqual(fdi_cfg["imgsz"], 1024)
+        self.assertEqual(fdi_cfg["batch"], 6)
         self.assertEqual(fdi_cfg["hsv_h"], 0.0)
         self.assertEqual(fdi_cfg["hsv_s"], 0.0)
         self.assertTrue(fdi_cfg["cos_lr"])
@@ -896,8 +897,11 @@ class FdiResolutionAblationTests(unittest.TestCase):
             dt.recommended_fdi_batch_size(640, base_batch=0)
 
     def test_get_tier1_config_fdi_scales_batch_with_imgsz(self) -> None:
+        cfg_default = dt.get_tier1_config("fdi")
         cfg_640 = dt.get_tier1_config("fdi", imgsz=640)
         cfg_1024 = dt.get_tier1_config("fdi", imgsz=1024)
+        self.assertEqual(cfg_default["imgsz"], 1024)
+        self.assertEqual(cfg_default["batch"], 6)
         self.assertEqual(cfg_640["batch"], 16)
         self.assertEqual(cfg_640["fliplr"], 0.0)
         self.assertEqual(cfg_1024["imgsz"], 1024)
