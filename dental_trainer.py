@@ -1200,6 +1200,129 @@ def compute_optimal_conf_thresholds(
     return report
 
 
+def recommended_fdi_batch_size(imgsz: int, base_batch: int = 16) -> int:
+    """
+    Computes a VRAM-safe batch size for FDI YOLO11-seg training on a 16 GB GPU (e.g. Kaggle T4)
+    as input resolution scales above the `640px` baseline.
+
+    Scaling follows approximate activation memory growth (`(640 / imgsz) ** 2`), clamped to
+    multiples of 2 (minimum 2) while preserving `base_batch` exactly at `imgsz <= 640`.
+
+    Args:
+        imgsz: Square training input resolution in pixels (must be positive).
+        base_batch: Baseline batch size at `imgsz=640` (default `16`).
+
+    Returns:
+        int: Recommended batch size for the requested `imgsz`.
+
+    Raises:
+        ValueError: If `imgsz` or `base_batch` is not positive.
+    """
+    if imgsz <= 0:
+        raise ValueError(f"imgsz must be positive, got {imgsz}")
+    if base_batch <= 0:
+        raise ValueError(f"base_batch must be positive, got {base_batch}")
+
+    if imgsz <= 640:
+        return base_batch
+
+    # Quadratic memory scaling approximation rounded down to a safe power-of-2-friendly step.
+    scaled = int(base_batch * (640.0 / float(imgsz)) ** 2)
+    rounded = max(2, (scaled // 2) * 2)
+    return min(base_batch, rounded)
+
+
+def compare_fdi_resolution_reports(
+    reports: dict[int, dict[str, Any]],
+    baseline_imgsz: int = 640,
+    min_mask_map50_95_gain: float = 0.015,
+) -> dict[str, Any]:
+    """
+    Compares FDI segmentation evaluation reports across input resolutions (`imgsz`), focusing
+    on mask boundary quality (`mask.mAP50_95`) as recommended by Rehan et al. (arXiv:2609.21628).
+
+    Args:
+        reports: Mapping from `imgsz` (e.g., `640`, `1024`, `1280`) to `evaluate_model()` report dicts.
+        baseline_imgsz: Reference resolution used to compute metric deltas (default `640`).
+        min_mask_map50_95_gain: Minimum `mask.mAP50_95` improvement over `baseline_imgsz` required
+            to recommend adopting a higher resolution (default `+0.015`).
+
+    Returns:
+        dict[str, Any]: Summary containing `baseline_imgsz`, per-resolution `results`,
+        `best_mask_map50_95_imgsz`, and `recommended_imgsz`.
+    """
+    if not reports:
+        return {
+            "baseline_imgsz": baseline_imgsz,
+            "min_mask_map50_95_gain": min_mask_map50_95_gain,
+            "results": [],
+            "best_mask_map50_95_imgsz": None,
+            "recommended_imgsz": None,
+        }
+
+    # Fall back to the smallest evaluated resolution if baseline_imgsz is absent.
+    ref_imgsz = baseline_imgsz if baseline_imgsz in reports else min(reports.keys())
+    ref = reports[ref_imgsz]
+    ref_box = ref.get("box", {})
+    ref_mask = ref.get("mask", {})
+    ref_macro_f1 = ref.get("optimal_conf_thresholds", {}).get("_macro", {}).get("mean_best_f1")
+
+    results: list[dict[str, Any]] = []
+    for imgsz in sorted(reports.keys()):
+        rep = reports[imgsz]
+        box = rep.get("box", {})
+        mask = rep.get("mask", {})
+        macro_f1 = rep.get("optimal_conf_thresholds", {}).get("_macro", {}).get("mean_best_f1")
+
+        # Extract the 5 weakest mask AP50 classes to track anterior/third-molar bottlenecks.
+        per_class_mask = rep.get("per_class_mask_ap50", {})
+        worst_5 = sorted(per_class_mask.items(), key=lambda kv: kv[1])[:5]
+
+        def _delta(cur: float | None, base: float | None) -> float | None:
+            if cur is None or base is None:
+                return None
+            return round(float(cur) - float(base), 4)
+
+        results.append(
+            {
+                "imgsz": imgsz,
+                "box_mAP50": box.get("mAP50"),
+                "box_mAP50_95": box.get("mAP50_95"),
+                "mask_mAP50": mask.get("mAP50"),
+                "mask_mAP50_95": mask.get("mAP50_95"),
+                "macro_f1": macro_f1,
+                "delta_box_mAP50": _delta(box.get("mAP50"), ref_box.get("mAP50")),
+                "delta_box_mAP50_95": _delta(box.get("mAP50_95"), ref_box.get("mAP50_95")),
+                "delta_mask_mAP50": _delta(mask.get("mAP50"), ref_mask.get("mAP50")),
+                "delta_mask_mAP50_95": _delta(mask.get("mAP50_95"), ref_mask.get("mAP50_95")),
+                "delta_macro_f1": _delta(macro_f1, ref_macro_f1),
+                "worst_5_mask_classes": [{"fdi": k, "ap50": v} for k, v in worst_5],
+                "onnx_size_mb": rep.get("onnx_size_mb"),
+            }
+        )
+
+    valid_mask = [r for r in results if r["mask_mAP50_95"] is not None]
+    best_entry = max(valid_mask, key=lambda r: r["mask_mAP50_95"]) if valid_mask else None
+    best_imgsz = best_entry["imgsz"] if best_entry is not None else ref_imgsz
+
+    # Only recommend promoting a higher resolution if it clears the practical gain threshold.
+    recommended_imgsz = ref_imgsz
+    if (
+        best_entry is not None
+        and best_entry["delta_mask_mAP50_95"] is not None
+        and best_entry["delta_mask_mAP50_95"] >= min_mask_map50_95_gain
+    ):
+        recommended_imgsz = best_entry["imgsz"]
+
+    return {
+        "baseline_imgsz": ref_imgsz,
+        "min_mask_map50_95_gain": min_mask_map50_95_gain,
+        "results": results,
+        "best_mask_map50_95_imgsz": best_imgsz,
+        "recommended_imgsz": recommended_imgsz,
+    }
+
+
 def get_tier1_config(
     key: str,
     imgsz: int | None = None,
@@ -1231,10 +1354,11 @@ def get_tier1_config(
         ValueError: If `key` is not `"fdi"` or `"disease"`.
     """
     if key == "fdi":
+        effective_imgsz = imgsz if imgsz is not None else 640
         return {
             "model": model,
-            "imgsz": imgsz if imgsz is not None else 640,
-            "batch": 16,
+            "imgsz": effective_imgsz,
+            "batch": recommended_fdi_batch_size(effective_imgsz, base_batch=16),
             "epochs": 100,
             "patience": 25,
             "fliplr": 0.0,  # Offline anatomically remapped mirrors are generated in train/.
@@ -3580,6 +3704,114 @@ class DentalDualTrainer:
             do_eval=True,
         )
 
+        return summary
+
+    def run_fdi_resolution_ablation(
+        self,
+        imgsz_list: tuple[int, ...] = (640, 1024),
+        model: str = "yolo11m-seg.pt",
+        epochs: int = 100,
+        val_ratio: float = 0.2,
+        seed: int = 42,
+        mirror_fdi_train: bool = True,
+        min_mask_map50_95_gain: float = 0.015,
+        export_candidates: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Runs a controlled FDI tooth segmentation resolution ablation (Issue #6) comparing
+        `mask.mAP50_95`, `box.mAP50_95`, `macro_f1`, and worst-5 class AP50 across `imgsz_list`.
+
+        Each resolution trains in its own isolated run directory (`dentex_fdi_seg_res<imgsz>`)
+        and leaves `exports/teeth_fdi_seg.onnx` untouched unless `export_candidates=True`.
+        The comparison summary is written to `exports/fdi_resolution_ablation_report.json`.
+
+        Args:
+            imgsz_list: Candidate square input resolutions to benchmark (default `(640, 1024)`).
+            model: Base Ultralytics YOLO11-seg checkpoint (default `"yolo11m-seg.pt"`).
+            epochs: Training epochs per resolution (default `100`).
+            val_ratio: Validation fraction for stratified splitting (default `0.2`).
+            seed: Random seed shared across all resolutions for a fair paired comparison.
+            mirror_fdi_train: When True, includes anatomically mirrored horizontal flips in train.
+            min_mask_map50_95_gain: Minimum mask `mAP50_95` improvement over the baseline to
+                recommend promoting a higher resolution (default `0.015`).
+            export_candidates: When True, exports candidate ONNX files per resolution to record
+                exported file sizes without overwriting `teeth_fdi_seg.onnx`.
+
+        Returns:
+            dict[str, Any]: Comparison report generated by `compare_fdi_resolution_reports()`.
+        """
+        device, workers = self.detect_device()
+
+        # Step 1: Prepare one shared stratified FDI dataset split for fair cross-resolution comparison.
+        fdi_yaml = self.prepare_dataset(
+            "fdi",
+            val_ratio=val_ratio,
+            seed=seed,
+            stratified=True,
+            mirror_fdi_train=mirror_fdi_train,
+        )
+        if fdi_yaml is None:
+            return compare_fdi_resolution_reports({}, min_mask_map50_95_gain=min_mask_map50_95_gain)
+
+        reports: dict[int, dict[str, Any]] = {}
+        for imgsz in imgsz_list:
+            cfg = get_tier1_config("fdi", imgsz=imgsz, model=model)
+            cfg["epochs"] = epochs
+            run_name = f"dentex_fdi_seg_res{imgsz}"
+            log.info(
+                f"\n=== [FDI Ablation] imgsz={imgsz} | batch={cfg['batch']} | epochs={epochs} | run={run_name} ==="
+            )
+            best_weights = self.train_pipeline(
+                "fdi",
+                cfg,
+                device,
+                workers,
+                do_export=False,
+                do_eval=False,
+                run_name_override=run_name,
+            )
+            if best_weights is None:
+                continue
+
+            report = self.evaluate_model("fdi", weights_path=best_weights, imgsz=imgsz)
+            if report is None:
+                continue
+
+            if export_candidates:
+                prod_onnx = self.exports_dir / "teeth_fdi_seg.onnx"
+                backup_onnx = self.exports_dir / ".teeth_fdi_seg.onnx.bak"
+                had_prod = prod_onnx.exists()
+                try:
+                    if had_prod:
+                        shutil.copy2(prod_onnx, backup_onnx)
+                    self.export_onnx("fdi", weights_path=best_weights, imgsz=imgsz)
+                    if prod_onnx.exists():
+                        candidate_out = self.exports_dir / f"teeth_fdi_seg_res{imgsz}.onnx"
+                        shutil.copy2(prod_onnx, candidate_out)
+                        report["onnx_size_mb"] = round(candidate_out.stat().st_size / (1024 * 1024), 2)
+                except Exception as exc:  # pragma: no cover - optional export failure
+                    log.warning(f"[FDI Ablation] Candidate ONNX export failed for imgsz={imgsz}: {exc}")
+                finally:
+                    # Strictly preserve any existing production teeth_fdi_seg.onnx during ablation.
+                    if had_prod and backup_onnx.exists():
+                        shutil.move(str(backup_onnx), str(prod_onnx))
+                    elif not had_prod and prod_onnx.exists():
+                        prod_onnx.unlink()
+
+            reports[imgsz] = report
+
+        baseline_imgsz = 640 if 640 in reports else (min(reports.keys()) if reports else 640)
+        summary = compare_fdi_resolution_reports(
+            reports,
+            baseline_imgsz=baseline_imgsz,
+            min_mask_map50_95_gain=min_mask_map50_95_gain,
+        )
+
+        # Persist comparison JSON for reproducible review before changing production defaults.
+        self.exports_dir.mkdir(parents=True, exist_ok=True)
+        out_path = self.exports_dir / "fdi_resolution_ablation_report.json"
+        out_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        log.info(f"[FDI Ablation] Saved comparison report -> {out_path}")
         return summary
 
     # -----------------------------------------------------------------------

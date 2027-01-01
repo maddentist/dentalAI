@@ -879,5 +879,69 @@ class TestExportVerificationAndReleaseTrigger(unittest.TestCase):
                 self.assertEqual(kwargs["initial_delay_seconds"], 0)
 
 
+class FdiResolutionAblationTests(unittest.TestCase):
+    """Unit tests for Issue #6 FDI input-resolution ablation helpers."""
+
+    def test_recommended_fdi_batch_size_scales_safely(self) -> None:
+        self.assertEqual(dt.recommended_fdi_batch_size(416), 16)
+        self.assertEqual(dt.recommended_fdi_batch_size(640), 16)
+        self.assertEqual(dt.recommended_fdi_batch_size(800), 10)
+        self.assertEqual(dt.recommended_fdi_batch_size(1024), 6)
+        self.assertEqual(dt.recommended_fdi_batch_size(1280), 4)
+        self.assertEqual(dt.recommended_fdi_batch_size(2048), 2)
+
+        with self.assertRaises(ValueError):
+            dt.recommended_fdi_batch_size(0)
+        with self.assertRaises(ValueError):
+            dt.recommended_fdi_batch_size(640, base_batch=0)
+
+    def test_get_tier1_config_fdi_scales_batch_with_imgsz(self) -> None:
+        cfg_640 = dt.get_tier1_config("fdi", imgsz=640)
+        cfg_1024 = dt.get_tier1_config("fdi", imgsz=1024)
+        self.assertEqual(cfg_640["batch"], 16)
+        self.assertEqual(cfg_640["fliplr"], 0.0)
+        self.assertEqual(cfg_1024["imgsz"], 1024)
+        self.assertEqual(cfg_1024["batch"], 6)
+        self.assertEqual(cfg_1024["fliplr"], 0.0)
+
+    def test_compare_fdi_resolution_reports_recommends_gain_above_threshold(self) -> None:
+        reports = {
+            640: {
+                "box": {"mAP50": 0.9817, "mAP50_95": 0.5545},
+                "mask": {"mAP50": 0.9744, "mAP50_95": 0.4887},
+                "per_class_mask_ap50": {"41": 0.9181, "42": 0.9325, "11": 0.9879},
+                "optimal_conf_thresholds": {"_macro": {"mean_best_f1": 0.9731}},
+            },
+            1024: {
+                "box": {"mAP50": 0.9821, "mAP50_95": 0.5900},
+                "mask": {"mAP50": 0.9750, "mAP50_95": 0.5427},
+                "per_class_mask_ap50": {"41": 0.9450, "42": 0.9510, "11": 0.9890},
+                "optimal_conf_thresholds": {"_macro": {"mean_best_f1": 0.9760}},
+                "onnx_size_mb": 46.5,
+            },
+        }
+        summary = dt.compare_fdi_resolution_reports(reports, baseline_imgsz=640, min_mask_map50_95_gain=0.015)
+        self.assertEqual(summary["baseline_imgsz"], 640)
+        self.assertEqual(summary["best_mask_map50_95_imgsz"], 1024)
+        self.assertEqual(summary["recommended_imgsz"], 1024)
+        res_1024 = next(r for r in summary["results"] if r["imgsz"] == 1024)
+        self.assertAlmostEqual(res_1024["delta_mask_mAP50_95"], 0.054, places=4)
+        self.assertEqual(res_1024["worst_5_mask_classes"][0]["fdi"], "41")
+
+    def test_compare_fdi_resolution_reports_keeps_baseline_when_gain_is_small(self) -> None:
+        reports = {
+            640: {"box": {"mAP50": 0.98, "mAP50_95": 0.55}, "mask": {"mAP50": 0.97, "mAP50_95": 0.49}},
+            1024: {"box": {"mAP50": 0.981, "mAP50_95": 0.555}, "mask": {"mAP50": 0.971, "mAP50_95": 0.500}},
+        }
+        summary = dt.compare_fdi_resolution_reports(reports, baseline_imgsz=640, min_mask_map50_95_gain=0.015)
+        self.assertEqual(summary["best_mask_map50_95_imgsz"], 1024)
+        self.assertEqual(summary["recommended_imgsz"], 640)
+
+    def test_compare_fdi_resolution_reports_handles_empty(self) -> None:
+        summary = dt.compare_fdi_resolution_reports({})
+        self.assertIsNone(summary["recommended_imgsz"])
+        self.assertEqual(summary["results"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
