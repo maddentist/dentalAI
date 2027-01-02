@@ -223,7 +223,216 @@ def _resolve_secret(secret_name: str, explicit_value: str | None = None) -> str 
     except Exception:
         pass
 
+    # 4. Google Colab userdata fallback (silently skipped outside Colab or if secret is absent).
+    try:
+        from google.colab import userdata  # type: ignore[import-not-found]
+
+        colab_value = userdata.get(secret_name)
+        if colab_value and str(colab_value).strip():
+            return str(colab_value).strip()
+    except Exception:
+        pass
+
     return None
+
+
+DEFAULT_TELEMETRY_URL = "https://dentalai-telemetry.maddentist.workers.dev"
+
+
+def detect_compute_provider() -> str:
+    """Detect whether execution is running on Kaggle, Google Colab, or locally."""
+    if os.environ.get("KAGGLE_KERNEL_RUN_TYPE") or Path("/kaggle/working").exists():
+        return "kaggle"
+    if os.environ.get("COLAB_RELEASE_TAG") or os.environ.get("COLAB_GPU"):
+        return "colab"
+    try:
+        import google.colab  # type: ignore[import-not-found]  # noqa: F401
+
+        return "colab"
+    except Exception:
+        return "local"
+
+
+def _detect_gpu_name() -> str | None:
+    """Return the primary CUDA GPU name if available, otherwise ``None``."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return str(torch.cuda.get_device_name(0))
+    except Exception:
+        pass
+    return None
+
+
+class TrainingTelemetryReporter:
+    """Best-effort HTTP heartbeat reporter for live training monitoring in DentalAI Telemetry.
+
+    Strictly opt-in via ``TELEMETRY_TRAINING_KEY`` (env var, Kaggle Secret, or Colab Secret).
+    When no key is configured, all calls are silent no-ops. Network errors are logged at debug
+    level and never interrupt or fail training.
+    """
+
+    def __init__(
+        self,
+        model_name: str,
+        total_epochs: int | None = None,
+        val_metric_name: str | None = None,
+        run_id: str | None = None,
+        provider: str | None = None,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        timeout_s: float = 5.0,
+    ) -> None:
+        from datetime import datetime, timezone
+        import time
+
+        self.model_name = model_name
+        self.total_epochs = total_epochs
+        self.val_metric_name = val_metric_name
+        self.provider = (provider or detect_compute_provider()).lower()
+        self.api_key = _resolve_secret("TELEMETRY_TRAINING_KEY", api_key)
+        resolved_url = _resolve_secret("TELEMETRY_URL", base_url) or DEFAULT_TELEMETRY_URL
+        self.endpoint = f"{resolved_url.rstrip('/')}/api/training/heartbeat"
+        self.timeout_s = timeout_s
+        self.gpu_name = _detect_gpu_name() if self.api_key else None
+        now = datetime.now(timezone.utc)
+        self.started_at = now.isoformat().replace("+00:00", "Z")
+        self._start_mono = time.monotonic()
+        self._best_metric: float | None = None
+        stamp = now.strftime("%Y%m%d-%H%M%S")
+        safe_model = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in model_name)
+        self.run_id = run_id or f"{self.provider}-{safe_model}-{stamp}"
+
+    @property
+    def enabled(self) -> bool:
+        """Return ``True`` when a training telemetry key is configured."""
+        return bool(self.api_key)
+
+    def send(
+        self,
+        status: str,
+        *,
+        stage: str | None = None,
+        epoch: int | None = None,
+        loss: float | None = None,
+        val_metric: float | None = None,
+        learning_rate: float | None = None,
+        message: str | None = None,
+        record_metric: bool = True,
+    ) -> bool:
+        """POST a single heartbeat payload to ``/api/training/heartbeat`` (best-effort)."""
+        if not self.enabled:
+            return False
+
+        from datetime import datetime, timezone
+        import time
+        import urllib.request
+
+        elapsed_s = max(0.0, time.monotonic() - self._start_mono)
+        eta_s: float | None = None
+        if status == "running" and epoch and epoch > 0 and self.total_epochs and self.total_epochs >= epoch:
+            rate = elapsed_s / epoch
+            eta_s = max(0.0, rate * (self.total_epochs - epoch))
+
+        if val_metric is not None:
+            if self._best_metric is None or val_metric > self._best_metric:
+                self._best_metric = val_metric
+
+        payload: dict[str, Any] = {
+            "runId": self.run_id,
+            "provider": self.provider,
+            "modelName": self.model_name,
+            "stage": stage,
+            "status": status,
+            "epoch": epoch,
+            "totalEpochs": self.total_epochs,
+            "loss": round(float(loss), 6) if loss is not None else None,
+            "valMetric": round(float(val_metric), 6) if val_metric is not None else None,
+            "valMetricName": self.val_metric_name,
+            "bestMetric": round(float(self._best_metric), 6) if self._best_metric is not None else None,
+            "learningRate": float(learning_rate) if learning_rate is not None else None,
+            "gpuName": self.gpu_name,
+            "elapsedS": round(elapsed_s, 1),
+            "etaS": round(eta_s, 1) if eta_s is not None else None,
+            "message": message[:500] if message else None,
+            "source": "trainer",
+            "startedAt": self.started_at,
+            "recordedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "recordMetric": record_metric,
+        }
+
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            self.endpoint,
+            data=body,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.api_key}",
+                "User-Agent": "dentalai-trainer/1.0",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s):
+                return True
+        except Exception as exc:
+            log.debug(f"Training telemetry heartbeat skipped: {exc}")
+            return False
+
+    def build_ultralytics_callbacks(self) -> dict[str, Any]:
+        """Create Ultralytics trainer callbacks for per-epoch YOLO heartbeat reporting."""
+
+        def _on_train_start(trainer: Any) -> None:
+            total = getattr(trainer, "epochs", None)
+            if isinstance(total, int) and total > 0:
+                self.total_epochs = total
+            self.send("running", stage="train", epoch=0, message="YOLO training started", record_metric=False)
+
+        def _on_fit_epoch_end(trainer: Any) -> None:
+            epoch_idx = int(getattr(trainer, "epoch", 0)) + 1
+            loss_val: float | None = None
+            tloss = getattr(trainer, "loss_items", None)
+            if tloss is not None:
+                try:
+                    loss_val = float(tloss.sum().item()) if hasattr(tloss, "sum") else float(sum(tloss))
+                except Exception:
+                    loss_val = None
+
+            val_metric: float | None = None
+            metrics = getattr(trainer, "metrics", None)
+            if isinstance(metrics, dict):
+                for m_key in ("metrics/mAP50(M)", "metrics/mAP50(B)", "metrics/mAP50-95(M)", "metrics/mAP50-95(B)"):
+                    if m_key in metrics and metrics[m_key] is not None:
+                        try:
+                            val_metric = float(metrics[m_key])
+                            if not self.val_metric_name:
+                                self.val_metric_name = "mAP50" if "mAP50(" in m_key else "mAP50-95"
+                            break
+                        except Exception:
+                            pass
+
+            lr_val: float | None = None
+            optimizer = getattr(trainer, "optimizer", None)
+            if optimizer is not None and getattr(optimizer, "param_groups", None):
+                try:
+                    lr_val = float(optimizer.param_groups[0].get("lr"))
+                except Exception:
+                    lr_val = None
+
+            self.send(
+                "running",
+                stage="train",
+                epoch=epoch_idx,
+                loss=loss_val,
+                val_metric=val_metric,
+                learning_rate=lr_val,
+            )
+
+        return {
+            "on_train_start": _on_train_start,
+            "on_fit_epoch_end": _on_fit_epoch_end,
+        }
 
 
 def verify_exported_artifacts(
@@ -3550,9 +3759,20 @@ class DentalDualTrainer:
             if opt_key in cfg:
                 train_kwargs[opt_key] = cfg[opt_key]
 
+        reporter = TrainingTelemetryReporter(
+            model_name=key,
+            total_epochs=int(cfg["epochs"]),
+            val_metric_name="mAP50",
+            run_id=f"{detect_compute_provider()}-{run_name}",
+        )
+        reporter.send("running", stage="setup", epoch=0, message=f"Starting {run_name}", record_metric=False)
+
         model: YOLO | None = None
         try:
             model = YOLO(init_weights)
+            if reporter.enabled:
+                for event_name, cb in reporter.build_ultralytics_callbacks().items():
+                    model.add_callback(event_name, cb)
             results = model.train(**train_kwargs)
 
             save_dir = getattr(results, "save_dir", None)
@@ -3566,6 +3786,7 @@ class DentalDualTrainer:
 
             # Step 5: Evaluate per-class AP50 & optimal F1 confidence thresholds (never blocks export).
             if do_eval and weights_arg is not None:
+                reporter.send("running", stage="eval", message="Evaluating best checkpoint", record_metric=False)
                 try:
                     self.evaluate_pipeline(
                         key,
@@ -3580,12 +3801,15 @@ class DentalDualTrainer:
 
             # Step 6: Export the exact run's best.pt checkpoint directly to ONNX.
             if do_export:
+                reporter.send("running", stage="export", message="Exporting ONNX artifact", record_metric=False)
                 self.export_onnx(key, weights_path=weights_arg, imgsz=cfg["imgsz"])
 
+            reporter.send("completed", stage="done", epoch=int(cfg["epochs"]), message=f"Finished {run_name}", record_metric=False)
             return weights_arg
-        except Exception:
+        except Exception as exc:
             log.error(f"Pipeline '{key}' crashed:")
             log.error(traceback.format_exc())
+            reporter.send("failed", stage="error", message=str(exc), record_metric=False)
             return None
         finally:
             if model is not None:
@@ -4613,6 +4837,14 @@ class DentalDualTrainer:
         epochs_no_improve = 0
         best_report: dict[str, Any] | None = None
 
+        reporter = TrainingTelemetryReporter(
+            model_name="disease_crop_cls",
+            total_epochs=int(epochs),
+            val_metric_name="mAP50",
+            run_id=f"{detect_compute_provider()}-{run_name}",
+        )
+        reporter.send("running", stage="train", epoch=0, message=f"Starting {run_name}", record_metric=False)
+
         # Step 3: Training & validation loop selecting checkpoint strictly by macro validation AP.
         for epoch in range(1, epochs + 1):
             model.train()
@@ -4687,6 +4919,16 @@ class DentalDualTrainer:
                 f"val mAP={val_map:.4f} ({per_cls_log})"
             )
 
+            lr_now = float(optimizer.param_groups[0]["lr"]) if optimizer.param_groups else None
+            reporter.send(
+                "running",
+                stage="train",
+                epoch=epoch,
+                loss=avg_loss,
+                val_metric=val_map,
+                learning_rate=lr_now,
+            )
+
             if val_map > best_val_ap:
                 best_val_ap = val_map
                 epochs_no_improve = 0
@@ -4716,7 +4958,16 @@ class DentalDualTrainer:
                     break
 
         if best_report is None:
+            reporter.send("failed", stage="error", message="No valid checkpoint produced", record_metric=False)
             return None
+
+        reporter.send(
+            "completed",
+            stage="done",
+            val_metric=best_val_ap,
+            message=f"Best val mAP={best_val_ap:.4f}",
+            record_metric=False,
+        )
 
         # Step 4: Save disease_crop_eval_report.json and export best checkpoint to static ONNX.
         if save_report:
