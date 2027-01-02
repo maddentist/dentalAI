@@ -62,6 +62,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import gc
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1198,6 +1199,24 @@ def compute_optimal_conf_thresholds(
         }
 
     return report
+
+
+def release_cuda_memory() -> None:
+    """
+    Runs Python garbage collection and releases cached PyTorch CUDA allocator blocks.
+
+    Prevents parent Jupyter kernel processes from retaining multi-GB VRAM caches across
+    sequential YOLO teacher/pseudo-label/student DDP stages (e.g. Kaggle T4 x2).
+    """
+    gc.collect()
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            if hasattr(torch.cuda, "ipc_collect"):
+                torch.cuda.ipc_collect()
+    except Exception:
+        # Best-effort cleanup; never abort a training run on allocator housekeeping errors.
+        pass
 
 
 def recommended_fdi_batch_size(imgsz: int, base_batch: int = 16) -> int:
@@ -3150,6 +3169,10 @@ class DentalDualTrainer:
                     ):
                         mirrors_added += 1
 
+        # Release teacher GPU weights & allocator cache before Student DDP spawns child processes.
+        del teacher
+        release_cuda_memory()
+
         # Step 5: Purge Ultralytics label caches so the student run indexes all newly added samples.
         self.purge_caches(dataset_dir)
         total_train = sum(1 for p in train_img_dir.iterdir() if p.is_file())
@@ -3363,6 +3386,8 @@ class DentalDualTrainer:
             report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
             log.info(f"[{key}] Saved evaluation report -> {report_path}")
 
+        del model
+        release_cuda_memory()
         return report
 
     def export_onnx(
@@ -3525,6 +3550,7 @@ class DentalDualTrainer:
             if opt_key in cfg:
                 train_kwargs[opt_key] = cfg[opt_key]
 
+        model: YOLO | None = None
         try:
             model = YOLO(init_weights)
             results = model.train(**train_kwargs)
@@ -3532,6 +3558,11 @@ class DentalDualTrainer:
             save_dir = getattr(results, "save_dir", None)
             best_pt = Path(save_dir) / "weights" / "best.pt" if save_dir else None
             weights_arg = best_pt if best_pt and best_pt.exists() else self.find_latest_weights(key, run_name)
+
+            # Free training model VRAM before running validation/export in the same process.
+            del model
+            model = None
+            release_cuda_memory()
 
             # Step 5: Evaluate per-class AP50 & optimal F1 confidence thresholds (never blocks export).
             if do_eval and weights_arg is not None:
@@ -3556,6 +3587,10 @@ class DentalDualTrainer:
             log.error(f"Pipeline '{key}' crashed:")
             log.error(traceback.format_exc())
             return None
+        finally:
+            if model is not None:
+                del model
+            release_cuda_memory()
 
     # -----------------------------------------------------------------------
     # 5. Tier 1 End-to-End Orchestrator (Kaggle Notebook & Local CLI Friendly)

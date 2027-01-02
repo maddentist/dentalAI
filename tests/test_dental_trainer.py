@@ -946,6 +946,18 @@ class FdiResolutionAblationTests(unittest.TestCase):
         self.assertIsNone(summary["recommended_imgsz"])
         self.assertEqual(summary["results"], [])
 
+    def test_release_cuda_memory_calls_empty_cache_when_available(self) -> None:
+        from unittest import mock
+
+        with (
+            mock.patch.object(dt.torch.cuda, "is_available", return_value=True),
+            mock.patch.object(dt.torch.cuda, "empty_cache") as mock_empty,
+            mock.patch.object(dt.torch.cuda, "ipc_collect") as mock_ipc,
+        ):
+            dt.release_cuda_memory()
+            mock_empty.assert_called_once()
+            mock_ipc.assert_called_once()
+
     def test_run_fdi_resolution_ablation_calls_evaluate_pipeline_and_preserves_prod_onnx(self) -> None:
         import tempfile
         from pathlib import Path
